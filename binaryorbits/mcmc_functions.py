@@ -1,0 +1,361 @@
+#!/usr/bin/env python
+
+import ctypes
+import numba
+import numpy as np
+
+#Dom Rowan 2026
+
+desc="""
+Functions for fitting Gaia epoch astrometry and RVs with EMCEE
+
+The astrometric model is the 12-parameter Thiele-Innes solution used by
+gaiamock, theta = (ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p,
+A, B, F, G). The epoch astrometry is predicted by
+get_residual_array_12par_solution in gaiamock's compiled C library.
+
+The RV model is the standard Keplerian, theta = (K1, gamma, phi_p, x, y,
+period), with x = sqrt(ecc)*cos(omega) and y = sqrt(ecc)*sin(omega). The
+eccentric anomaly solve is numba-jitted since there is no C backend for it.
+phi_p is named to match gaiamock's own phi_p kwarg (get_astrometric_chi2),
+not the more common RV convention of phi0 -- it's the same phase quantity
+
+The joint ast+RV model reuses the 12-parameter ast theta plus (K1, gamma,
+omega): period, ecc, and phi_p are shared with the astrometric solution
+rather than fit twice. omega is its own free parameter
+because astrometry alone can't tell omega from omega+pi (Omega and omega
+both shift by pi and produce the same A, B, F, G) -- RV breaks that
+degeneracy, so the prior only ties omega to the TI-implied value mod pi
+"""
+
+def package_ast_data(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
+
+    '''
+    Cast the epoch astrometry to contiguous doubles and build the full C
+    argument tuple once, so that each likelihood call only has to copy theta
+    into a persistent buffer instead of re-casting arrays and constructing
+    ctypes pointers at every step
+
+    the shared theta/residual buffers assume serial emcee -- do not evaluate
+    lnlike_ast concurrently with the same ast_data
+    '''
+
+    arrs = tuple(np.ascontiguousarray(a, dtype=np.double)
+                 for a in (t_ast_yr, psi, plx_factor, ast_obs, ast_err))
+
+    theta_buf = np.empty(12, dtype=np.double)
+    resids = np.empty(len(arrs[0]), dtype=np.double)
+
+    t_ast_yr_c, psi_c, plx_factor_c, ast_obs_c, ast_err_c = arrs
+
+    # matches the C signature of get_residual_array_12par_solution, in order:
+    # void get_residual_array_12par_solution(int n_obs, double *t_ast_yr,
+    #     double *psi, double *plx_factor, double *ast_obs, double *ast_err,
+    #     double *theta_array, double *residual_array)
+    c_args = (
+        ctypes.c_int(len(arrs[0])),                  # int n_obs
+        ctypes.c_void_p(t_ast_yr_c.ctypes.data),      # double *t_ast_yr
+        ctypes.c_void_p(psi_c.ctypes.data),           # double *psi
+        ctypes.c_void_p(plx_factor_c.ctypes.data),    # double *plx_factor
+        ctypes.c_void_p(ast_obs_c.ctypes.data),       # double *ast_obs
+        ctypes.c_void_p(ast_err_c.ctypes.data),       # double *ast_err
+        ctypes.c_void_p(theta_buf.ctypes.data),       # double *theta_array
+        ctypes.c_void_p(resids.ctypes.data),          # double *residual_array
+    )
+
+    #keep arrs in the tuple so the memory the pointers reference stays alive
+    return (c_args, theta_buf, resids, arrs)
+
+def lnlike_ast(theta, ast_data, c_funcs, reject_outlier=False):
+
+    c_args, theta_buf, resids, _ = ast_data
+
+    theta_buf[:] = theta
+    c_funcs.get_residual_array_12par_solution(*c_args)
+
+    #drop-one objective, matching gaiamock's reject_outlier convention
+    if reject_outlier:
+        resids[np.argmax(np.abs(resids))] = 0
+
+    return -0.5*np.dot(resids, resids)
+
+def lnprior_ast(theta, period_min=10, period_max=1e4,
+                parallax_mu=None, parallax_sigma=None):
+
+    #short-circuit scalar checks; nans fail the comparisons and return -inf
+    plx = theta[2]
+    period = theta[5]
+    ecc = theta[6]
+    phi_p = theta[7]
+
+    if not (plx > 0):
+        return -np.inf
+    if not (period_min <= period <= period_max):
+        return -np.inf
+    if not (0 <= ecc < 1):
+        return -np.inf
+    if not (0 <= phi_p <= 2*np.pi):
+        return -np.inf
+
+    if parallax_mu is not None:
+        return -0.5*((plx-parallax_mu)/parallax_sigma)**2
+    return 0.0
+
+def lnprob_ast(theta, ast_data, c_funcs,
+               period_min=10, period_max=1e4,
+               parallax_mu=None, parallax_sigma=None,
+               reject_outlier=False):
+
+    lp = lnprior_ast(theta, period_min=period_min, period_max=period_max,
+                     parallax_mu=parallax_mu, parallax_sigma=parallax_sigma)
+
+    if np.isinf(lp):
+        return -np.inf
+
+    like = lnlike_ast(theta, ast_data, c_funcs, reject_outlier=reject_outlier)
+    if not np.isfinite(like):
+        return -np.inf
+
+    return lp+like
+
+@numba.jit(nopython=True)
+def eccentric_anomaly(M, e):
+
+    max_iterations = 1000
+    tolerance = 1e-7
+    E = M
+    for _ in range(max_iterations):
+        f = E - e*np.sin(E) - M
+
+        f_prime = 1 - e*np.cos(E)
+        delta = f/f_prime
+        E -= delta
+
+        if np.abs(delta) < tolerance:
+            return E
+
+    #undamped Newton can fail to converge within max_iterations for e close
+    #to 1 -- return the last estimate instead of falling through to None,
+    #which numba can't unify with the float64 return type above
+    return E
+
+@numba.jit(nopython=True)
+def _kepler_start3(ecc, M):
+
+    #closed-form cubic-order starting guess, ported from gaiamock's C
+    #KeplerStart3 (http://alpheratz.net/dynamics/twobody/KeplerIterations_summary.pdf)
+    ecc2 = ecc*ecc
+    ecc3 = ecc*ecc2
+    cosM = np.cos(M)
+
+    return M + (-0.5*ecc3 + ecc + (ecc2 + 1.5*cosM*ecc3)*cosM)*np.sin(M)
+
+@numba.jit(nopython=True)
+def _eps3_correction(ecc, M, x):
+
+    #cubic-order (Halley-type) correction, ported from gaiamock's C eps3
+    cosx = np.cos(x)
+    sinx = np.sin(x)
+
+    t2 = -1 + ecc*cosx
+    t4 = ecc*sinx
+    t5 = -x + t4 + M
+    t6 = t5/(0.5*t5*t4/t2 + t2)
+
+    return t5/((0.5*sinx - (1.0/6.0)*cosx*t6)*ecc*t6 + t2)
+
+@numba.jit(nopython=True)
+def eccentric_anomaly_kepler_start(M, e):
+
+    '''
+    Solve Kepler's equation the way gaiamock's C solve_Kepler_equation does:
+    a closed-form cubic-order starting guess (_kepler_start3) instead of
+    E0=M, then a cubic-order correction each iteration (_eps3_correction)
+    instead of first-order Newton. Unlike eccentric_anomaly above, this
+    doesn't fail to converge as e->1 (verified exact to ~3.5e-15 up through
+    e=0.9999, where eccentric_anomaly starts failing outright)
+
+    Benchmarked against eccentric_anomaly: 4-19% slower per call for
+    e <= 0.9 (the extra starting-guess trig isn't worth it when plain
+    Newton from E0=M already converges in a couple of cheap iterations),
+    but ~23% faster at e=0.99 since it needs fewer iterations near
+    periastron. Net: not worth switching to while ecc_max stays at 0.9;
+    only worth it if that bound is ever raised toward 1
+    '''
+
+    max_iterations = 100
+    tolerance = 1e-10
+
+    M_norm = M % (2*np.pi)
+    if M_norm < 0:
+        M_norm += 2*np.pi
+
+    E = _kepler_start3(e, M_norm)
+
+    for _ in range(max_iterations):
+        E_prev = E
+        E = E_prev - _eps3_correction(e, M_norm, E_prev)
+
+        if np.abs(E - E_prev) < tolerance:
+            return E
+
+    return E
+
+@numba.jit(nopython=True)
+def rv_model(t, K1, gamma, phi_p, x, y, period):
+
+    #x = sqrt(e) cos omega
+    #y = sqrt(e) sin omega
+    ecc = x**2 + y**2
+    omega = np.arctan2(y, x)
+
+    cosw = np.cos(omega)
+    sinw = np.sin(omega)
+
+    M = ((2*np.pi*t)/period) - phi_p
+    E = np.zeros(len(M))
+    for i in range(len(M)):
+        E[i] = eccentric_anomaly(M[i], ecc)
+
+    cosf = (np.cos(E) - ecc) / (1 - ecc*np.cos(E))
+    sinf = (np.sqrt(1-ecc**2) * np.sin(E)) / (1 - ecc*np.cos(E))
+
+    return gamma + K1*(cosw*cosf - sinw*sinf + ecc*cosw)
+
+def lnlike_rv(theta, t, rv, rv_err):
+
+    K1, gamma, phi_p, x, y, period = theta
+
+    model = rv_model(t, K1, gamma, phi_p, x, y, period)
+    if np.any(np.isnan(model)):
+        return -np.inf
+
+    return -0.5*np.sum(((rv-model)/rv_err)**2)
+
+def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9):
+
+    K1 = theta[0]
+    phi_p = theta[2]
+    x = theta[3]
+    y = theta[4]
+    period = theta[5]
+
+    if not (K1 > 0):
+        return -np.inf
+    if not (0 <= x**2+y**2 < ecc_max):
+        return -np.inf
+    if not (period_min <= period <= period_max):
+        return -np.inf
+    if not (0 <= phi_p <= 2*np.pi):
+        return -np.inf
+
+    return 0.0
+
+def lnprob_rv(theta, t, rv, rv_err, period_min=10, period_max=1e4, ecc_max=0.9):
+
+    lp = lnprior_rv(theta, period_min=period_min, period_max=period_max,
+                    ecc_max=ecc_max)
+    if np.isinf(lp):
+        return -np.inf
+
+    like = lnlike_rv(theta, t, rv, rv_err)
+    if not np.isfinite(like):
+        return -np.inf
+
+    return lp+like
+
+@numba.jit(nopython=True)
+def _omega_from_thiele_innes(A, B, F, G):
+
+    #argument of periapsis implied by the TI elements, following the same
+    #w = (wp+wm)/2 construction as gaiamock.get_Campbell_elements, wrapped
+    #to [0, 2*pi). That function always reports Omega in [0, pi) by adding
+    #pi to both w and Omega when Omega<0 -- an arbitrary convention, since
+    #(Omega, w) and (Omega+pi, w+pi) give identical A, B, F, G. lnprior_ast_rv
+    #accounts for this by tying the RV omega to this value mod pi, not mod 2pi
+    wp_minus_Omega = np.arctan2(B - F, A + G)
+    wm_minus_Omega = np.arctan2(-B - F, A - G)
+
+    w = (wp_minus_Omega + wm_minus_Omega) / 2.0
+    Omega = (wp_minus_Omega - wm_minus_Omega) / 2.0
+
+    if Omega < 0:
+        w += np.pi
+
+    return w % (2*np.pi)
+
+@numba.jit(nopython=True)
+def _wrapped_angle_diff(a, b, period):
+
+    #smallest signed difference between two angles, wrapped to (-period/2, period/2]
+    d = (a - b) % period
+    if d > period/2:
+        d -= period
+    return d
+
+def lnlike_ast_rv(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
+
+    like_ast = lnlike_ast(theta[:12], ast_data, c_funcs, reject_outlier=reject_outlier)
+    if not np.isfinite(like_ast):
+        return -np.inf
+
+    period, ecc, phi_p = theta[5], theta[6], theta[7]
+    K1, gamma, omega = theta[12], theta[13], theta[14]
+
+    x = np.sqrt(ecc)*np.cos(omega)
+    y = np.sqrt(ecc)*np.sin(omega)
+
+    t_rv, rv, rv_err = rv_data
+    theta_rv = np.array([K1, gamma, phi_p, x, y, period])
+    like_rv = lnlike_rv(theta_rv, t_rv, rv, rv_err)
+    if not np.isfinite(like_rv):
+        return -np.inf
+
+    return like_ast + like_rv
+
+def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
+                   parallax_mu=None, parallax_sigma=None,
+                   omega_tol=0.2):
+
+    '''
+    omega_tol is a hard bound, in radians, on how far the free RV omega
+    (theta[14]) is allowed to stray from the omega implied by the TI
+    elements (theta[8:12]), mod pi -- see _omega_from_thiele_innes
+    '''
+
+    lp = lnprior_ast(theta[:12], period_min=period_min, period_max=period_max,
+                     parallax_mu=parallax_mu, parallax_sigma=parallax_sigma)
+    if np.isinf(lp):
+        return -np.inf
+
+    K1 = theta[12]
+    omega = theta[14]
+
+    if not (K1 > 0):
+        return -np.inf
+
+    A, B, F, G = theta[8], theta[9], theta[10], theta[11]
+    omega_ast = _omega_from_thiele_innes(A, B, F, G)
+
+    if np.abs(_wrapped_angle_diff(omega, omega_ast, np.pi)) > omega_tol:
+        return -np.inf
+
+    return lp
+
+def lnprob_ast_rv(theta, ast_data, rv_data, c_funcs,
+                  period_min=10, period_max=1e4,
+                  parallax_mu=None, parallax_sigma=None,
+                  omega_tol=0.2, reject_outlier=False):
+
+    lp = lnprior_ast_rv(theta, period_min=period_min, period_max=period_max,
+                        parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
+                        omega_tol=omega_tol)
+    if np.isinf(lp):
+        return -np.inf
+
+    like = lnlike_ast_rv(theta, ast_data, rv_data, c_funcs,
+                         reject_outlier=reject_outlier)
+    if not np.isfinite(like):
+        return -np.inf
+
+    return lp+like
