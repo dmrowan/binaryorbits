@@ -15,13 +15,16 @@ A, B, F, G). The epoch astrometry is predicted by
 get_residual_array_12par_solution in gaiamock's compiled C library.
 
 The RV model is the standard Keplerian, theta = (K1, gamma, phi_p, x, y,
-period), with x = sqrt(ecc)*cos(omega) and y = sqrt(ecc)*sin(omega). The
+period, *rv_offsets), with x = sqrt(ecc)*cos(omega) and y = sqrt(ecc)*sin(omega).
+gamma is the systemic velocity of the reference instrument (offset_group 0)
+and rv_offsets are the offsets of each other offset_group relative to it, so
+theta is unchanged when there is only one instrument. The
 eccentric anomaly solve is numba-jitted since there is no C backend for it.
 phi_p is named to match gaiamock's own phi_p kwarg (get_astrometric_chi2),
 not the more common RV convention of phi0 -- it's the same phase quantity
 
 The joint ast+RV model reuses the 12-parameter ast theta plus (K1, gamma,
-omega): period, ecc, and phi_p are shared with the astrometric solution
+omega, *rv_offsets): period, ecc, and phi_p are shared with the astrometric solution
 rather than fit twice. omega is its own free parameter
 because astrometry alone can't tell omega from omega+pi (Omega and omega
 both shift by pi and produce the same A, B, F, G) -- RV breaks that
@@ -222,17 +225,23 @@ def rv_model(t, K1, gamma, phi_p, x, y, period):
 
     return gamma + K1*(cosw*cosf - sinw*sinf + ecc*cosw)
 
-def lnlike_rv(theta, t, rv, rv_err):
+def lnlike_rv(theta, t, rv, rv_err, offset_group):
 
-    K1, gamma, phi_p, x, y, period = theta
+    K1, gamma, phi_p, x, y, period = theta[:6]
+    rv_offsets = theta[6:]
 
     model = rv_model(t, K1, gamma, phi_p, x, y, period)
     if np.any(np.isnan(model)):
         return -np.inf
 
+    #Each RV is shifted by its instrument's offset from the reference
+    #instrument, which has offset_group 0 and no offset
+    model = model + np.concatenate([[0.0], rv_offsets])[offset_group]
+
     return -0.5*np.sum(((rv-model)/rv_err)**2)
 
-def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9):
+def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9,
+               rv_offset_sigma=1.5):
 
     K1 = theta[0]
     phi_p = theta[2]
@@ -249,16 +258,27 @@ def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9):
     if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
 
-    return 0.0
+    #Offsets get a Gaussian prior of width rv_offset_sigma (km/s) centered
+    #on zero, with a hard bound at 10 km/s -- an offset near the bound
+    #shows up in the posterior and means something else is wrong
+    lp = 0.0
+    for rv_offset in theta[6:]:
+        if not (np.abs(rv_offset) <= 10):
+            return -np.inf
+        if rv_offset_sigma is not None:
+            lp += -0.5*(rv_offset/rv_offset_sigma)**2
 
-def lnprob_rv(theta, t, rv, rv_err, period_min=10, period_max=1e4, ecc_max=0.9):
+    return lp
+
+def lnprob_rv(theta, t, rv, rv_err, offset_group, period_min=10, period_max=1e4,
+              ecc_max=0.9, rv_offset_sigma=1.5):
 
     lp = lnprior_rv(theta, period_min=period_min, period_max=period_max,
-                    ecc_max=ecc_max)
+                    ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma)
     if np.isinf(lp):
         return -np.inf
 
-    like = lnlike_rv(theta, t, rv, rv_err)
+    like = lnlike_rv(theta, t, rv, rv_err, offset_group)
     if not np.isfinite(like):
         return -np.inf
 
@@ -305,9 +325,9 @@ def lnlike_ast_rv(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
     x = np.sqrt(ecc)*np.cos(omega)
     y = np.sqrt(ecc)*np.sin(omega)
 
-    t_rv, rv, rv_err = rv_data
-    theta_rv = np.array([K1, gamma, phi_p, x, y, period])
-    like_rv = lnlike_rv(theta_rv, t_rv, rv, rv_err)
+    t_rv, rv, rv_err, offset_group = rv_data
+    theta_rv = np.concatenate([[K1, gamma, phi_p, x, y, period], theta[15:]])
+    like_rv = lnlike_rv(theta_rv, t_rv, rv, rv_err, offset_group)
     if not np.isfinite(like_rv):
         return -np.inf
 
@@ -315,12 +335,15 @@ def lnlike_ast_rv(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
 
 def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
                    parallax_mu=None, parallax_sigma=None,
-                   omega_tol=0.2):
+                   omega_tol=0.2, rv_offset_sigma=1.5):
 
     '''
     omega_tol is a hard bound, in radians, on how far the free RV omega
     (theta[14]) is allowed to stray from the omega implied by the TI
     elements (theta[8:12]), mod pi -- see _omega_from_thiele_innes
+
+    rv_offset_sigma sets the prior on the RV offsets
+    (theta[15:]), as in lnprior_rv
     '''
 
     lp = lnprior_ast(theta[:12], period_min=period_min, period_max=period_max,
@@ -340,16 +363,23 @@ def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
     if np.abs(_wrapped_angle_diff(omega, omega_ast, np.pi)) > omega_tol:
         return -np.inf
 
+    for rv_offset in theta[15:]:
+        if not (np.abs(rv_offset) <= 10):
+            return -np.inf
+        if rv_offset_sigma is not None:
+            lp += -0.5*(rv_offset/rv_offset_sigma)**2
+
     return lp
 
 def lnprob_ast_rv(theta, ast_data, rv_data, c_funcs,
                   period_min=10, period_max=1e4,
                   parallax_mu=None, parallax_sigma=None,
-                  omega_tol=0.2, reject_outlier=False):
+                  omega_tol=0.2, reject_outlier=False,
+                  rv_offset_sigma=1.5):
 
     lp = lnprior_ast_rv(theta, period_min=period_min, period_max=period_max,
                         parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
-                        omega_tol=omega_tol)
+                        omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma)
     if np.isinf(lp):
         return -np.inf
 

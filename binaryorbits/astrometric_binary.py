@@ -170,7 +170,7 @@ class AstrometricBinary:
         self.ast_err = ast_err
         self.binned = binned
 
-    def load_rv(self, path, subtract_ref=True):
+    def load_rv(self, path, subtract_ref=True, offset_groups=None):
 
         '''
         Read a single-lined RV table (JD, RV1, RV1_err, Instrument columns,
@@ -181,9 +181,16 @@ class AstrometricBinary:
         which is only physically correct if both are measured from the same
         origin as t_ast_yr (see gaiamock.rescale_times_astrometry)
 
-        The RV likelihood here has no per-instrument offset or jitter term,
-        so every row is fit as one pooled dataset -- Instrument is kept only
-        to color points in plot_rv_orbit
+        Instrument is never changed. The offset_group column says which RV
+        offset each row gets: 0 for the reference instrument (the one with
+        the most RVs, which carries gamma) and 1..N-1 for the instruments in
+        self.offset_instruments[1:]. An instrument with a single RV has no
+        constraint on its own offset, so it goes in group 0 and is assumed
+        to have no offset relative to the reference
+
+        offset_groups is an optional dict {instrument: instrument} to tie
+        instruments together, e.g. {'CHIRON_2019': 'CHIRON'} gives the
+        CHIRON_2019 rows the CHIRON offset
         '''
 
         if isinstance(path, pd.core.frame.DataFrame):
@@ -195,6 +202,37 @@ class AstrometricBinary:
             self.df_rv['JD'] = self.df_rv.JD - DR4_REF_JD
 
         self.instrument_list = self.df_rv.Instrument.value_counts().index
+
+        if offset_groups is None:
+            offset_groups = {}
+
+        #Instrument whose offset each row uses, after applying offset_groups
+        offset_instrument = []
+        for instrument in self.df_rv.Instrument.values:
+            if instrument in offset_groups:
+                offset_instrument.append(offset_groups[instrument])
+            else:
+                offset_instrument.append(instrument)
+        offset_instrument = np.array(offset_instrument)
+
+        vc = pd.Series(offset_instrument).value_counts()
+
+        #Reference instrument first, then every instrument with at least
+        #two RVs. Singletons are left out, so their rows stay in group 0
+        self.offset_instruments = [vc.index[0]]
+        for instrument in vc.index[1:]:
+            if vc[instrument] >= 2:
+                self.offset_instruments.append(instrument)
+
+        offset_group = np.zeros(len(self.df_rv), dtype=int)
+        for i in range(len(self.offset_instruments)):
+            offset_group[offset_instrument == self.offset_instruments[i]] = i
+        self.df_rv['offset_group'] = offset_group
+
+    def _rv_offset_cols(self):
+
+        #Chain column names for the RV offsets, in theta order
+        return [ f'rv_offset_{instrument}' for instrument in self.offset_instruments[1:] ]
 
     def plot_raw_ast(self):
 
@@ -309,19 +347,28 @@ class AstrometricBinary:
         '''
         MCMC sampling of the single-lined RV orbit with emcee, starting the
         walkers in a ball around guess = (K1, gamma, phi_p, ecc, omega, period)
+
+        One RV offset per instrument in self.offset_instruments[1:] is
+        appended to theta, starting at zero. gamma is the reference
+        instrument's systemic velocity. Offset walkers start with a 0.2 km/s spread
         '''
 
         K1, gamma, phi_p, ecc, omega, period = guess
         x = np.sqrt(ecc)*np.cos(omega)
         y = np.sqrt(ecc)*np.sin(omega)
 
-        p0 = np.array([K1, gamma, phi_p, x, y, period])
+        n_offsets = len(self.offset_instruments) - 1
+        p0 = np.concatenate([[K1, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
 
         lnprob_kwargs.setdefault('period_min', 10)
         lnprob_kwargs.setdefault('period_max', 1e4)
+        lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
+        #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
+        #instead of a fraction of p0
+        scale[6:] = 0.2
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -333,7 +380,7 @@ class AstrometricBinary:
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
-                  self.df_rv.RV1_err.values)
+                   self.df_rv.RV1_err.values, self.df_rv.offset_group.values)
 
         self.rv_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_rv,
@@ -357,28 +404,37 @@ class AstrometricBinary:
         (not fit twice either, but not fixed) -- see the note in
         mcmc_functions.lnprior_ast_rv for why astrometry alone can't pin
         down omega vs omega+pi
+
+        One RV offset per instrument in self.offset_instruments[1:] is
+        appended after omega, starting at zero with a 0.2 km/s walker
+        spread, as in run_rv_mcmc
         '''
 
         if not hasattr(self, 'p0'):
             self.get_initial_solution()
 
         K1, gamma, omega = rv_guess
-        p0 = np.concatenate([self.p0, [K1, gamma, omega]])
+        n_offsets = len(self.offset_instruments) - 1
+        p0 = np.concatenate([self.p0, [K1, gamma, omega], np.zeros(n_offsets)])
 
         lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
         lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
         lnprob_kwargs.setdefault('omega_tol', 0.2)
+        lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
 
         ast_data = mcmc_functions.package_ast_data(
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err)
 
         rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
-                  self.df_rv.RV1_err.values)
+                   self.df_rv.RV1_err.values, self.df_rv.offset_group.values)
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
+        #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
+        #instead of a fraction of p0
+        scale[15:] = 0.2
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -591,7 +647,7 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_rv)
+        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_rv+self._rv_offset_cols())
 
         rv_samples['ecc'] = ( np.square(rv_samples.x.values) +
                               np.square(rv_samples.y.values) )
@@ -616,7 +672,7 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        ast_rv_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_rv)
+        ast_rv_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_rv+self._rv_offset_cols())
 
         #Periastron time in days relative to the reference epoch
         ast_rv_samples['Tp'] = ( ast_rv_samples.phi_p.values *
@@ -1075,13 +1131,23 @@ class AstrometricBinary:
             samples = samples[::thin]
 
         if params is None:
-            params = DEFAULT_CORNER_PARAMS[which]
+            params = list(DEFAULT_CORNER_PARAMS[which])
+            if which != 'ast_sampler':
+                params = params + self._rv_offset_cols()
 
         labels_dict = dict(CORNER_LABELS)
         labels_dict.update(CORNER_LABEL_OVERRIDES.get(which, {}))
+        units_dict = dict(CORNER_UNITS)
+
+        #RV offset labels depend on the instruments, so they're built here
+        if hasattr(self, 'offset_instruments'):
+            for instrument in self.offset_instruments[1:]:
+                label = instrument.replace('_', r'\_')
+                labels_dict[f'rv_offset_{instrument}'] = r'$\delta\rm{RV}_{\rm{'+label+r'}}\ \rm{[km/s]}$'
+                units_dict[f'rv_offset_{instrument}'] = r'$\rm{[km/s]}$'
 
         labels = [ labels_dict.get(c, c) for c in params ]
-        units = [ CORNER_UNITS.get(c, '') for c in params ]
+        units = [ units_dict.get(c, '') for c in params ]
 
         samples = samples[params]
 
@@ -1233,8 +1299,9 @@ class AstrometricBinary:
 
         '''
         Plot the single-lined RV model with the observed RVs, colored by
-        instrument. The RV likelihood has no per-instrument offset, so
-        nothing is subtracted from the data -- Instrument is plot styling only
+        instrument. Each RV has the median offset of its offset_group
+        (from the which chain) subtracted, so all instruments are shown on
+        the reference instrument's velocity scale
 
         which_pred, if given ('ast_sampler' or 'ast_rv_sampler'), overlays
         the RV curve predicted by that chain's astrometric orbit for a dark
@@ -1300,13 +1367,21 @@ class AstrometricBinary:
                         x, y, sample.period)
                 ax.plot(t_grid, model, color=pred_color, lw=1, alpha=0.2, zorder=1)
 
+        #Median offset per offset_group, zero for the reference instrument
+        rv_offsets = [0.0]
+        for col in self._rv_offset_cols():
+            rv_offsets.append(rv_samples[col].median())
+        rv_offsets = np.array(rv_offsets)
+
         data_handles = []
         for instrument, df_instrument in self.df_rv.groupby('Instrument'):
             if isinstance(data_color, dict):
                 color = data_color.get(instrument, 'black')
             else:
                 color = data_color
-            eb = ax.errorbar(df_instrument.JD, df_instrument.RV1,
+            rv_corrected = ( df_instrument.RV1.values -
+                             rv_offsets[df_instrument.offset_group.values] )
+            eb = ax.errorbar(df_instrument.JD, rv_corrected,
                              yerr=df_instrument.RV1_err,
                              marker='o', color=color, ls='',
                              alpha=0.8,
@@ -1429,8 +1504,18 @@ class AstrometricBinary:
             params = [ c for c in samples_list[0].columns if c in common_cols ]
 
 
-        labels = [ CORNER_LABELS.get(c, c) for c in params ]
-        units = [ CORNER_UNITS.get(c, '') for c in params ]
+        labels_dict = dict(CORNER_LABELS)
+        units_dict = dict(CORNER_UNITS)
+
+        #RV offset labels depend on the instruments, as in plot_corner
+        if hasattr(self, 'offset_instruments'):
+            for instrument in self.offset_instruments[1:]:
+                label = instrument.replace('_', r'\_')
+                labels_dict[f'rv_offset_{instrument}'] = r'$\delta\rm{RV}_{\rm{'+label+r'}}\ \rm{[km/s]}$'
+                units_dict[f'rv_offset_{instrument}'] = r'$\rm{[km/s]}$'
+
+        labels = [ labels_dict.get(c, c) for c in params ]
+        units = [ units_dict.get(c, '') for c in params ]
 
         samples_list = [ s[[c for c in params if c in s.columns]]
                          for s in samples_list ]
