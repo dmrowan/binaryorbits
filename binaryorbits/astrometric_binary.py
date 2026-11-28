@@ -6,7 +6,7 @@ from astropy import units as u
 import corner
 import emcee
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
+from matplotlib.legend_handler import HandlerTuple
 from matplotlib import rc
 rc('text', usetex=True)
 import numpy as np
@@ -27,9 +27,17 @@ AU_PER_DAY_KMS = (1*u.AU/u.day).to('km/s').value   # 1731.46 km/s
 mcmc_cols = ['ra_off', 'dec_off', 'plx', 'pmra', 'pmdec',
              'period', 'ecc', 'phi_p', 'A', 'B', 'F', 'G']
 
-mcmc_cols_rv = ['K1', 'gamma', 'phi_p', 'x', 'y', 'period']
+mcmc_cols_sb1 = ['K1', 'gamma', 'phi_p', 'x', 'y', 'period']
 
-mcmc_cols_ast_rv = mcmc_cols + ['K1', 'gamma', 'omega']
+mcmc_cols_ast_sb1 = mcmc_cols + ['K1', 'gamma', 'omega']
+
+mcmc_cols_sb2 = ['K1', 'K2', 'gamma', 'phi_p', 'x', 'y', 'period']
+
+mcmc_cols_ast_sb2 = mcmc_cols + ['K1', 'K2', 'gamma', 'omega']
+
+#M sin^3(i) in Msun from P in days and K in km/s: 1 day * (1 km/s)^3 / (2*pi*G),
+#the same constant as the spectroscopic mass function
+MSINI_CONST = 1.0361e-7
 
 #Axis labels and unit strings for every chain column, shared by the corner
 #plot methods. Columns missing here fall back to the raw column name
@@ -67,7 +75,12 @@ CORNER_LABELS = {
         'G': r'$G\ \rm{[mas]}$',
         'K1': r'$K_1\ \rm{[km/s]}$',
         'gamma': r'$\gamma\ \rm{[km/s]}$',
-        'a1_m_a0': r'$a_1-a_0\ \rm{[AU]}$'}
+        'a1_m_a0': r'$a_1-a_0\ \rm{[AU]}$',
+        'K2': r'$K_2\ \rm{[km/s]}$',
+        'M1_sin3i': r'$M_1\sin^3 i\ \rm{[M_\odot]}$',
+        'M2_sin3i': r'$M_2\sin^3 i\ \rm{[M_\odot]}$',
+        'a_rel': r'$a_{\rm{rel}}\ \rm{[AU]}$',
+        'eps_alt': r'$\epsilon_{\rm{alt}}=F_2/F_1$'}
 
 CORNER_UNITS = {
         'ra_off': r'$\rm{[mas]}$',
@@ -103,12 +116,21 @@ CORNER_UNITS = {
         'G': r'$\rm{[mas]}$',
         'K1': r'$\rm{[km/s]}$',
         'gamma': r'$\rm{[km/s]}$',
-        'a1_m_a0': r'$\rm{[AU]}$'}
+        'a1_m_a0': r'$\rm{[AU]}$',
+        'K2': r'$\rm{[km/s]}$',
+        'M1_sin3i': r'$\rm{[M_\odot]}$',
+        'M2_sin3i': r'$\rm{[M_\odot]}$',
+        'a_rel': r'$\rm{[AU]}$',
+        'eps_alt': ''}
 
 #Per-sampler label overrides: the joint chain carries both fM/fM_rv and
 #omega/omega_ast, so its generic labels are qualified to tell them apart
 CORNER_LABEL_OVERRIDES = {
-        'ast_rv_sampler': {
+        'ast_sb1_sampler': {
+                'fM': r'$f(M)_{ast}\ \rm{[M_\odot]}$',
+                'omega': r'$\omega_{RV}\ \rm{[rad]}$',
+                'omega_deg': r'$\omega_{RV}\ \rm{[deg]}$'},
+        'ast_sb2_sampler': {
                 'fM': r'$f(M)_{ast}\ \rm{[M_\odot]}$',
                 'omega': r'$\omega_{RV}\ \rm{[rad]}$',
                 'omega_deg': r'$\omega_{RV}\ \rm{[deg]}$'}}
@@ -117,9 +139,12 @@ CORNER_LABEL_OVERRIDES = {
 DEFAULT_CORNER_PARAMS = {
         'ast_sampler': ['plx', 'pmra', 'pmdec', 'period', 'ecc', 'Tp',
                         'a0', 'Omega', 'omega', 'incl'],
-        'rv_sampler': ['K1', 'gamma', 'T0', 'ecc', 'omega', 'period'],
-        'ast_rv_sampler': ['plx', 'period', 'ecc', 'Tp', 'a0', 'incl',
-                           'K1', 'gamma', 'omega', 'omega_ast']}
+        'sb1_sampler': ['K1', 'gamma', 'T0', 'ecc', 'omega', 'period'],
+        'ast_sb1_sampler': ['plx', 'period', 'ecc', 'Tp', 'a0', 'incl',
+                           'K1', 'gamma', 'omega', 'omega_ast'],
+        'sb2_sampler': ['K1', 'K2', 'gamma', 'T0', 'ecc', 'omega', 'period'],
+        'ast_sb2_sampler': ['plx', 'period', 'ecc', 'Tp', 'a0', 'incl',
+                            'K1', 'K2', 'gamma', 'omega', 'omega_ast']}
 
 class AstrometricBinary:
 
@@ -177,7 +202,7 @@ class AstrometricBinary:
         matching binaryspectra's df_rv) into self.df_rv
 
         JD is shifted to days since DR4_REF_JD, not a free time_offset --
-        run_ast_rv_mcmc shares phi_p between the ast and RV halves of theta,
+        run_ast_sb1_mcmc shares phi_p between the ast and RV halves of theta,
         which is only physically correct if both are measured from the same
         origin as t_ast_yr (see gaiamock.rescale_times_astrometry)
 
@@ -191,6 +216,11 @@ class AstrometricBinary:
         offset_groups is an optional dict {instrument: instrument} to tie
         instruments together, e.g. {'CHIRON_2019': 'CHIRON'} gives the
         CHIRON_2019 rows the CHIRON offset
+
+        For a double-lined binary, add RV2 and RV2_err columns (the
+        secondary's RVs) for run_sb2_mcmc/run_ast_sb2_mcmc. Either RV1 or
+        RV2 may be NaN at an epoch where that component wasn't measured.
+        The SB1 fits only use RV1
         '''
 
         if isinstance(path, pd.core.frame.DataFrame):
@@ -233,6 +263,33 @@ class AstrometricBinary:
 
         #Chain column names for the RV offsets, in theta order
         return [ f'rv_offset_{instrument}' for instrument in self.offset_instruments[1:] ]
+
+    def is_sb2(self):
+        '''True if the loaded RV table has secondary RVs (RV2, RV2_err columns)'''
+        return ( hasattr(self, 'df_rv') and
+                 'RV2' in self.df_rv.columns and 'RV2_err' in self.df_rv.columns )
+
+    def _sb2_data(self):
+
+        '''
+        Argument tuple for mcmc_functions.lnlike_sb2:
+        (t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2). The masks
+        are built once here so the likelihood doesn't redo np.isfinite each call
+        '''
+
+        if not self.is_sb2():
+            raise ValueError('SB2 fits need RV2 and RV2_err columns in df_rv')
+
+        rv1 = self.df_rv.RV1.values.astype(float)
+        rv2 = self.df_rv.RV2.values.astype(float)
+        rv1_err = self.df_rv.RV1_err.values.astype(float)
+        rv2_err = self.df_rv.RV2_err.values.astype(float)
+
+        mask1 = np.isfinite(rv1) & np.isfinite(rv1_err)
+        mask2 = np.isfinite(rv2) & np.isfinite(rv2_err)
+
+        return (self.df_rv.JD.values.astype(float), rv1, rv1_err, rv2, rv2_err,
+                self.df_rv.offset_group.values, mask1, mask2)
 
     def plot_raw_ast(self):
 
@@ -341,7 +398,7 @@ class AstrometricBinary:
 
         self.ast_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_rv_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_sb1_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
                     **lnprob_kwargs):
 
         '''
@@ -373,7 +430,7 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_rv(
+            while np.isinf(mcmc_functions.lnprior_sb1(
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
                     period_max=lnprob_kwargs['period_max'])):
@@ -382,14 +439,14 @@ class AstrometricBinary:
         rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
                    self.df_rv.RV1_err.values, self.df_rv.offset_group.values)
 
-        self.rv_sampler = emcee.EnsembleSampler(
-                nwalkers, ndim, mcmc_functions.lnprob_rv,
+        self.sb1_sampler = emcee.EnsembleSampler(
+                nwalkers, ndim, mcmc_functions.lnprob_sb1,
                 args=rv_data,
                 kwargs=lnprob_kwargs)
 
-        self.rv_sampler.run_mcmc(pos, niters, progress=True)
+        self.sb1_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_ast_rv_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_ast_sb1_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
                         **lnprob_kwargs):
 
         '''
@@ -402,12 +459,12 @@ class AstrometricBinary:
 
         omega is a free parameter tied to the astrometric solution mod pi
         (not fit twice either, but not fixed) -- see the note in
-        mcmc_functions.lnprior_ast_rv for why astrometry alone can't pin
+        mcmc_functions.lnprior_ast_sb1 for why astrometry alone can't pin
         down omega vs omega+pi
 
         One RV offset per instrument in self.offset_instruments[1:] is
         appended after omega, starting at zero with a 0.2 km/s walker
-        spread, as in run_rv_mcmc
+        spread, as in run_sb1_mcmc
         '''
 
         if not hasattr(self, 'p0'):
@@ -439,19 +496,120 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast_rv(
+            while np.isinf(mcmc_functions.lnprior_ast_sb1(
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
                     period_max=lnprob_kwargs['period_max'],
                     omega_tol=lnprob_kwargs['omega_tol'])):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
-        self.ast_rv_sampler = emcee.EnsembleSampler(
-                nwalkers, ndim, mcmc_functions.lnprob_ast_rv,
+        self.ast_sb1_sampler = emcee.EnsembleSampler(
+                nwalkers, ndim, mcmc_functions.lnprob_ast_sb1,
                 args=(ast_data, rv_data, c_funcs),
                 kwargs=lnprob_kwargs)
 
-        self.ast_rv_sampler.run_mcmc(pos, niters, progress=True)
+        self.ast_sb1_sampler.run_mcmc(pos, niters, progress=True)
+
+    def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+                     **lnprob_kwargs):
+
+        '''
+        MCMC sampling of the double-lined RV orbit with emcee, starting the
+        walkers in a ball around guess = (K1, K2, gamma, phi_p, ecc, omega, period)
+
+        Star 2 shares the orbit, gamma, and the instrument offsets with star
+        1 and moves with -K2 (see mcmc_functions.lnlike_sb2). Offsets are
+        appended to theta as in run_sb1_mcmc
+        '''
+
+        sb2_data = self._sb2_data()
+
+        K1, K2, gamma, phi_p, ecc, omega, period = guess
+        x = np.sqrt(ecc)*np.cos(omega)
+        y = np.sqrt(ecc)*np.sin(omega)
+
+        n_offsets = len(self.offset_instruments) - 1
+        p0 = np.concatenate([[K1, K2, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
+
+        lnprob_kwargs.setdefault('period_min', 10)
+        lnprob_kwargs.setdefault('period_max', 1e4)
+        lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
+
+        ndim = len(p0)
+        scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
+        #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
+        scale[7:] = 0.2
+        pos = p0 + scale*np.random.randn(nwalkers, ndim)
+
+        #Redraw any walkers that scattered outside the prior
+        for i in range(nwalkers):
+            while np.isinf(mcmc_functions.lnprior_sb2(
+                    pos[i],
+                    period_min=lnprob_kwargs['period_min'],
+                    period_max=lnprob_kwargs['period_max'])):
+                pos[i] = p0 + scale*np.random.randn(ndim)
+
+        self.sb2_sampler = emcee.EnsembleSampler(
+                nwalkers, ndim, mcmc_functions.lnprob_sb2,
+                args=sb2_data,
+                kwargs=lnprob_kwargs)
+
+        self.sb2_sampler.run_mcmc(pos, niters, progress=True)
+
+    def run_ast_sb2_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+                         **lnprob_kwargs):
+
+        '''
+        Joint MCMC sampling of the astrometric 12-parameter Thiele-Innes
+        model and the double-lined RV orbit, as run_ast_sb1_mcmc but with
+        rv_guess = (K1, K2, gamma, omega). period, ecc, and phi_p are shared
+        with the astrometric solution, and omega is tied to the TI-implied
+        value mod pi (omega_tol)
+
+        With K2 the chain gives dynamical masses and the flux ratio without
+        set_M1 -- see _get_ast_sb2_mcmc_chain
+        '''
+
+        if not hasattr(self, 'p0'):
+            self.get_initial_solution()
+
+        sb2_data = self._sb2_data()
+
+        K1, K2, gamma, omega = rv_guess
+        n_offsets = len(self.offset_instruments) - 1
+        p0 = np.concatenate([self.p0, [K1, K2, gamma, omega], np.zeros(n_offsets)])
+
+        lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
+        lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
+        lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
+        lnprob_kwargs.setdefault('omega_tol', 0.2)
+        lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
+
+        ast_data = mcmc_functions.package_ast_data(
+                self.t_ast_yr, self.psi, self.plx_factor,
+                self.ast_obs, self.ast_err)
+
+        ndim = len(p0)
+        scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
+        #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
+        scale[16:] = 0.2
+        pos = p0 + scale*np.random.randn(nwalkers, ndim)
+
+        #Redraw any walkers that scattered outside the prior
+        for i in range(nwalkers):
+            while np.isinf(mcmc_functions.lnprior_ast_sb2(
+                    pos[i],
+                    period_min=lnprob_kwargs['period_min'],
+                    period_max=lnprob_kwargs['period_max'],
+                    omega_tol=lnprob_kwargs['omega_tol'])):
+                pos[i] = p0 + scale*np.random.randn(ndim)
+
+        self.ast_sb2_sampler = emcee.EnsembleSampler(
+                nwalkers, ndim, mcmc_functions.lnprob_ast_sb2,
+                args=(ast_data, sb2_data, c_funcs),
+                kwargs=lnprob_kwargs)
+
+        self.ast_sb2_sampler.run_mcmc(pos, niters, progress=True)
 
     def get_burnin(self, which='ast_sampler'):
         return self._burnin.get(which, 0)
@@ -472,7 +630,7 @@ class AstrometricBinary:
         or isochrone analysis, with optional 1-sigma uncertainty err. M1 is
         not a fit parameter -- it's the external input needed to turn the
         astrometric+RV constraint a1-a0 into the flux ratio eps=F2/F1 (see
-        _get_ast_rv_mcmc_chain): the spectroscopic mass function gives M2
+        _get_ast_sb1_mcmc_chain): the spectroscopic mass function gives M2
         for an assumed M1, the total mass gives a_rel, and
         eps/(1+eps) = (a1-a0)/a_rel
 
@@ -592,10 +750,14 @@ class AstrometricBinary:
 
         if which == 'ast_sampler':
             return self._get_ast_mcmc_chain(which=which)
-        elif which == 'rv_sampler':
-            return self._get_rv_mcmc_chain(which=which)
-        elif which == 'ast_rv_sampler':
-            return self._get_ast_rv_mcmc_chain(which=which)
+        elif which == 'sb1_sampler':
+            return self._get_sb1_mcmc_chain(which=which)
+        elif which == 'ast_sb1_sampler':
+            return self._get_ast_sb1_mcmc_chain(which=which)
+        elif which == 'sb2_sampler':
+            return self._get_sb2_mcmc_chain(which=which)
+        elif which == 'ast_sb2_sampler':
+            return self._get_ast_sb2_mcmc_chain(which=which)
         else:
             raise ValueError(f'which {which} sampler not recognized')
 
@@ -643,11 +805,11 @@ class AstrometricBinary:
 
         return ast_samples, lnprob
 
-    def _get_rv_mcmc_chain(self, which='rv_sampler'):
+    def _get_sb1_mcmc_chain(self, which='sb1_sampler'):
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_rv+self._rv_offset_cols())
+        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_sb1+self._rv_offset_cols())
 
         rv_samples['ecc'] = ( np.square(rv_samples.x.values) +
                               np.square(rv_samples.y.values) )
@@ -668,64 +830,78 @@ class AstrometricBinary:
 
         return rv_samples, lnprob
 
-    def _get_ast_rv_mcmc_chain(self, which='ast_rv_sampler'):
+    @staticmethod
+    def _add_joint_derived(joint_samples):
 
-        samples, lnprob = self._get_flat_mcmc_samples(which=which)
-
-        ast_rv_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_rv+self._rv_offset_cols())
+        '''
+        Derived columns shared by the joint ast+RV chains (ast_sb1_sampler and
+        ast_sb2_sampler): Tp, Campbell elements (omega_ast is the TI-implied
+        value), degree angles, both mass functions, K1_pred, and the x, y
+        aliases. Modifies joint_samples in place and returns it
+        '''
 
         #Periastron time in days relative to the reference epoch
-        ast_rv_samples['Tp'] = ( ast_rv_samples.phi_p.values *
-                                 ast_rv_samples.period.values / (2*np.pi) )
+        joint_samples['Tp'] = ( joint_samples.phi_p.values *
+                                 joint_samples.period.values / (2*np.pi) )
 
         #Campbell elements from the TI elements (Halbwachs+2023). omega_ast is
         #the TI-implied argument of periapsis -- distinct from the free RV
         #omega column, which is only tied to omega_ast mod pi (see
-        #mcmc_functions.lnprior_ast_rv), not fixed equal to it
+        #mcmc_functions.lnprior_ast_sb1), not fixed equal to it
         a0, Omega, omega_ast, incl = gaiamock.get_Campbell_elements(
-                A=ast_rv_samples.A.values, B=ast_rv_samples.B.values,
-                F=ast_rv_samples.F.values, G=ast_rv_samples.G.values)
+                A=joint_samples.A.values, B=joint_samples.B.values,
+                F=joint_samples.F.values, G=joint_samples.G.values)
 
-        ast_rv_samples['a0'] = a0
-        ast_rv_samples['Omega'] = Omega
-        ast_rv_samples['omega_ast'] = omega_ast
-        ast_rv_samples['incl'] = incl
+        joint_samples['a0'] = a0
+        joint_samples['Omega'] = Omega
+        joint_samples['omega_ast'] = omega_ast
+        joint_samples['incl'] = incl
 
         #degree versions of the angle columns
-        ast_rv_samples['phi_p_deg'] = np.degrees(ast_rv_samples.phi_p.values)
-        ast_rv_samples['Omega_deg'] = np.degrees(ast_rv_samples.Omega.values)
-        ast_rv_samples['omega_deg'] = np.degrees(ast_rv_samples.omega.values)
-        ast_rv_samples['omega_ast_deg'] = np.degrees(ast_rv_samples.omega_ast.values)
-        ast_rv_samples['incl_deg'] = np.degrees(ast_rv_samples.incl.values)
+        joint_samples['phi_p_deg'] = np.degrees(joint_samples.phi_p.values)
+        joint_samples['Omega_deg'] = np.degrees(joint_samples.Omega.values)
+        joint_samples['omega_deg'] = np.degrees(joint_samples.omega.values)
+        joint_samples['omega_ast_deg'] = np.degrees(joint_samples.omega_ast.values)
+        joint_samples['incl_deg'] = np.degrees(joint_samples.incl.values)
 
         #Astrometric mass function in Msun
-        ast_rv_samples['fM'] = ( (ast_rv_samples.a0.values/ast_rv_samples.plx.values)**3 /
-                                 (ast_rv_samples.period.values/365.25)**2 )
+        joint_samples['fM'] = ( (joint_samples.a0.values/joint_samples.plx.values)**3 /
+                                 (joint_samples.period.values/365.25)**2 )
 
         #Spectroscopic mass function in Msun, P in days and K1 in km/s
         #(1.0361e-7 = 1 day * (1 km/s)^3 / (2*pi*G), converted to Msun)
-        ast_rv_samples['fM_rv'] = ( 1.0361e-7 * ast_rv_samples.period.values *
-                                    ast_rv_samples.K1.values**3 *
-                                    (1 - ast_rv_samples.ecc.values**2)**1.5 )
+        joint_samples['fM_rv'] = ( 1.0361e-7 * joint_samples.period.values *
+                                    joint_samples.K1.values**3 *
+                                    (1 - joint_samples.ecc.values**2)**1.5 )
 
         #Predicted K1 (km/s) for a dark companion (a0=a1), as in
         #_get_ast_mcmc_chain. Here K1 is fit in the same chain, so
         #K1/K1_pred = a1/a0 per sample is an internal consistency check
         #(the same information as a1_m_a0 below, expressed as a ratio)
-        ast_rv_samples['K1_pred'] = ( AU_PER_DAY_KMS * 2*np.pi *
-                                      (ast_rv_samples.a0.values/ast_rv_samples.plx.values) *
-                                      np.sin(ast_rv_samples.incl.values) /
-                                      (ast_rv_samples.period.values *
-                                       np.sqrt(1-ast_rv_samples.ecc.values**2)) )
+        joint_samples['K1_pred'] = ( AU_PER_DAY_KMS * 2*np.pi *
+                                      (joint_samples.a0.values/joint_samples.plx.values) *
+                                      np.sin(joint_samples.incl.values) /
+                                      (joint_samples.period.values *
+                                       np.sqrt(1-joint_samples.ecc.values**2)) )
 
-        #x, y aliases matching mcmc_cols_rv's naming, so plot_rv_orbit/rv_model
-        #can use this chain the same way as the rv_sampler chain (phi_p is
-        #already shared, see run_ast_rv_mcmc). x, y use the free RV omega
+        #x, y aliases matching mcmc_cols_sb1's naming, so plot_rv_orbit/rv_model
+        #can use this chain the same way as the sb1_sampler chain (phi_p is
+        #already shared, see run_ast_sb1_mcmc). x, y use the free RV omega
         #(not omega_ast), matching what the likelihood evaluated
-        ast_rv_samples['x'] = ( np.sqrt(ast_rv_samples.ecc.values) *
-                                np.cos(ast_rv_samples.omega.values) )
-        ast_rv_samples['y'] = ( np.sqrt(ast_rv_samples.ecc.values) *
-                                np.sin(ast_rv_samples.omega.values) )
+        joint_samples['x'] = ( np.sqrt(joint_samples.ecc.values) *
+                                np.cos(joint_samples.omega.values) )
+        joint_samples['y'] = ( np.sqrt(joint_samples.ecc.values) *
+                                np.sin(joint_samples.omega.values) )
+
+        return joint_samples
+
+    def _get_ast_sb1_mcmc_chain(self, which='ast_sb1_sampler'):
+
+        samples, lnprob = self._get_flat_mcmc_samples(which=which)
+
+        ast_sb1_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb1+self._rv_offset_cols())
+
+        ast_sb1_samples = self._add_joint_derived(ast_sb1_samples)
 
         #Companion mass, if a primary mass estimate has been set: M1 is
         #drawn per sample (constant if no err was set, see set_M1/_draw_M1)
@@ -735,11 +911,11 @@ class AstrometricBinary:
         #derived quantities can be traced back to them
         if self._M1 is not None:
             rng = np.random.default_rng(0)
-            ast_rv_samples['M1'] = self._draw_M1(len(ast_rv_samples), rng=rng)
-            ast_rv_samples['M2'] = utils.M2_from_mass_function(
-                    ast_rv_samples.fM_rv.values,
-                    ast_rv_samples.M1.values,
-                    np.sin(ast_rv_samples.incl.values))
+            ast_sb1_samples['M1'] = self._draw_M1(len(ast_sb1_samples), rng=rng)
+            ast_sb1_samples['M2'] = utils.M2_from_mass_function(
+                    ast_sb1_samples.fM_rv.values,
+                    ast_sb1_samples.M1.values,
+                    np.sin(ast_sb1_samples.incl.values))
 
             #Flux ratio eps=F2/F1 from the mass ratio q=M2/M1 and
             #r=K1/K1_pred=a1/a0 (sin i cancels in r). With the companion's
@@ -749,22 +925,117 @@ class AstrometricBinary:
             #which no flux ratio can produce -- left unclipped so tension
             #between the astrometric a0 and the RV a1 shows up in the
             #posterior. Assumes B>beta (see the a1_m_a0 note below)
-            q = ast_rv_samples.M2.values / ast_rv_samples.M1.values
-            r = ast_rv_samples.K1.values / ast_rv_samples.K1_pred.values
-            ast_rv_samples['q'] = q
-            ast_rv_samples['eps'] = q*(r-1)/(r+q)
+            q = ast_sb1_samples.M2.values / ast_sb1_samples.M1.values
+            r = ast_sb1_samples.K1.values / ast_sb1_samples.K1_pred.values
+            ast_sb1_samples['q'] = q
+            ast_sb1_samples['eps'] = q*(r-1)/(r+q)
 
         #a1 - a0 (AU) is a joint constraint on the flux ratio eps=F2/F1 and
         #M1, not eps alone -- it equals a_rel*eps/(1+eps) only when the
         #companion's mass fraction exceeds its light fraction (a1 > B2*a_rel,
         #the dark/faint-companion regime this project targets); getting eps
         #itself needs a_rel, which needs an assumed M1 (no K2 to get it from)
-        a1 = (ast_rv_samples.K1.values*u.km/u.s)*(ast_rv_samples.period.values*u.day)*np.sqrt(1-ast_rv_samples.ecc.values**2)/(2*np.pi*np.sin(ast_rv_samples.incl.values))
+        a1 = (ast_sb1_samples.K1.values*u.km/u.s)*(ast_sb1_samples.period.values*u.day)*np.sqrt(1-ast_sb1_samples.ecc.values**2)/(2*np.pi*np.sin(ast_sb1_samples.incl.values))
         a1 = a1.to('AU').value
-        a0_au = ast_rv_samples.a0.values / ast_rv_samples.plx.values
-        ast_rv_samples['a1_m_a0'] = a1 - a0_au
+        a0_au = ast_sb1_samples.a0.values / ast_sb1_samples.plx.values
+        ast_sb1_samples['a1_m_a0'] = a1 - a0_au
 
-        return ast_rv_samples, lnprob
+        return ast_sb1_samples, lnprob
+
+    def _get_sb2_mcmc_chain(self, which='sb2_sampler'):
+
+        samples, lnprob = self._get_flat_mcmc_samples(which=which)
+
+        sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_sb2+self._rv_offset_cols())
+
+        sb2_samples['ecc'] = ( np.square(sb2_samples.x.values) +
+                               np.square(sb2_samples.y.values) )
+        sb2_samples['omega'] = np.arctan2(sb2_samples.y.values, sb2_samples.x.values)
+
+        #degree versions of the angle columns
+        sb2_samples['phi_p_deg'] = np.degrees(sb2_samples.phi_p.values)
+        sb2_samples['omega_deg'] = np.degrees(sb2_samples.omega.values)
+
+        #Time of periastron passage
+        sb2_samples['T0'] = sb2_samples.phi_p.values * sb2_samples.period.values / (2*np.pi)
+
+        P = sb2_samples.period.values
+        ecc = sb2_samples.ecc.values
+        K1 = sb2_samples.K1.values
+        K2 = sb2_samples.K2.values
+
+        #Star 1's spectroscopic mass function, as in the sb1_sampler chain
+        sb2_samples['fM'] = MSINI_CONST * P * K1**3 * (1 - ecc**2)**1.5
+
+        #Minimum masses M sin^3(i) and the mass ratio q = M2/M1 = K1/K2
+        msini = MSINI_CONST * P * (1 - ecc**2)**1.5 * (K1 + K2)**2
+        sb2_samples['M1_sin3i'] = msini * K2
+        sb2_samples['M2_sin3i'] = msini * K1
+        sb2_samples['q'] = K1 / K2
+
+        return sb2_samples, lnprob
+
+    def _get_ast_sb2_mcmc_chain(self, which='ast_sb2_sampler'):
+
+        '''
+        Joint ast+SB2 chain. Beyond the columns shared with the ast_sb1_sampler
+        chain (see _add_joint_derived), K2 plus the astrometric inclination
+        gives everything without set_M1:
+
+        - M1_sin3i, M2_sin3i, and q = M2/M1 = K1/K2 from the RVs alone
+        - M1, M2 from the minimum masses and the astrometric sin(i)
+        - a_rel (AU), the relative orbit, from (K1+K2) and sin(i)
+        - eps = F2/F1 from the photocenter orbit a0/plx = |B - beta|*a_rel,
+          with B = q/(1+q) the companion's mass fraction and
+          beta = eps/(1+eps) its light fraction
+
+        The sign in |B - beta| can't be measured: the astrometry fixes the
+        photocenter orbit only up to a 180 deg rotation on the sky (the same
+        reason omega is tied to omega_ast mod pi), and that rotation doesn't
+        change the RVs. eps takes beta = B - a0/a_rel (photocenter on star
+        1's side, beta < B), matching the ast_sb1_sampler convention. eps_alt
+        takes beta = B + a0/a_rel (photocenter on star 2's side, beta > B),
+        which is only physical when B + a0/a_rel < 1. Neither is clipped, so
+        an unphysical branch shows up as eps < 0 or eps_alt < 0
+        '''
+
+        samples, lnprob = self._get_flat_mcmc_samples(which=which)
+
+        ast_sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb2+self._rv_offset_cols())
+
+        ast_sb2_samples = self._add_joint_derived(ast_sb2_samples)
+
+        P = ast_sb2_samples.period.values
+        ecc = ast_sb2_samples.ecc.values
+        K1 = ast_sb2_samples.K1.values
+        K2 = ast_sb2_samples.K2.values
+        sini = np.sin(ast_sb2_samples.incl.values)
+
+        msini = MSINI_CONST * P * (1 - ecc**2)**1.5 * (K1 + K2)**2
+        ast_sb2_samples['M1_sin3i'] = msini * K2
+        ast_sb2_samples['M2_sin3i'] = msini * K1
+        ast_sb2_samples['M1'] = ast_sb2_samples.M1_sin3i.values / sini**3
+        ast_sb2_samples['M2'] = ast_sb2_samples.M2_sin3i.values / sini**3
+        ast_sb2_samples['q'] = K1 / K2
+
+        #Relative semi-major axis in AU: a sin(i) = K P sqrt(1-e^2) / (2 pi),
+        #with K/AU_PER_DAY_KMS in AU/day and P in days
+        a_rel = ( (K1 + K2) * P * np.sqrt(1 - ecc**2) /
+                  (2*np.pi * sini * AU_PER_DAY_KMS) )
+        ast_sb2_samples['a_rel'] = a_rel
+
+        B = K1 / (K1 + K2)
+        a0_au = ast_sb2_samples.a0.values / ast_sb2_samples.plx.values
+
+        beta = B - a0_au/a_rel
+        beta_alt = B + a0_au/a_rel
+        ast_sb2_samples['eps'] = beta / (1 - beta)
+        ast_sb2_samples['eps_alt'] = beta_alt / (1 - beta_alt)
+
+        #a1 - a0 in AU, as in the ast_sb1_sampler chain (a1 = B*a_rel)
+        ast_sb2_samples['a1_m_a0'] = B*a_rel - a0_au
+
+        return ast_sb2_samples, lnprob
 
     def get_orbit_solution(self, which='ast_sampler'):
 
@@ -1120,7 +1391,7 @@ class AstrometricBinary:
         plotted column needs an entry, corner.corner skips the truth marker
         for any column left out
 
-        plot_ast_corner, plot_rv_corner, and plot_ast_rv_corner are thin
+        plot_ast_corner, plot_sb1_corner, and plot_ast_sb1_corner are thin
         wrappers that fix which
         '''
 
@@ -1198,11 +1469,11 @@ class AstrometricBinary:
         '''plot_corner for the ast_sampler chain; see plot_corner for kwargs'''
         return self.plot_corner(which=which, **kwargs)
 
-    def plot_rv_corner(self, which='rv_sampler', **kwargs):
-        '''plot_corner for the rv_sampler chain; see plot_corner for kwargs'''
+    def plot_sb1_corner(self, which='sb1_sampler', **kwargs):
+        '''plot_corner for the sb1_sampler chain; see plot_corner for kwargs'''
         return self.plot_corner(which=which, **kwargs)
 
-    def plot_ast_rv_corner(self, which='ast_rv_sampler', **kwargs):
+    def plot_ast_sb1_corner(self, which='ast_sb1_sampler', **kwargs):
 
         '''
         truths, if given, is a dict of {column_name: true_value} -- not every
@@ -1215,14 +1486,29 @@ class AstrometricBinary:
 
         a1_m_a0 (a1-a0, in AU) is not in the default params -- pass it
         explicitly if wanted. It's a joint constraint on the flux ratio and
-        M1, not the flux ratio alone (see _get_ast_rv_mcmc_chain), and only
+        M1, not the flux ratio alone (see _get_ast_sb1_mcmc_chain), and only
         equals a_rel*eps/(1+eps) when the companion's mass fraction exceeds
         its light fraction
         '''
 
         return self.plot_corner(which=which, **kwargs)
 
-    def plot_K1_comparison(self, which_pred='ast_sampler', which_meas='rv_sampler',
+    def plot_sb2_corner(self, which='sb2_sampler', **kwargs):
+        '''plot_corner for the sb2_sampler chain; see plot_corner for kwargs'''
+        return self.plot_corner(which=which, **kwargs)
+
+    def plot_ast_sb2_corner(self, which='ast_sb2_sampler', **kwargs):
+
+        '''
+        plot_corner for the ast_sb2_sampler chain. omega and omega_ast are
+        tied mod pi, as in plot_ast_sb1_corner. The dynamical quantities
+        (M1, M2, q, a_rel, eps, eps_alt) aren't in the default params -- pass
+        them explicitly, e.g. params=['M1', 'M2', 'q', 'incl_deg', 'eps']
+        '''
+
+        return self.plot_corner(which=which, **kwargs)
+
+    def plot_K1_comparison(self, which_pred='ast_sampler', which_meas='sb1_sampler',
                            ax=None, savefig=None, nbins=50, colors=None,
                            legend_kwargs=None):
 
@@ -1234,12 +1520,12 @@ class AstrometricBinary:
         astrometric a0/incl is off)
 
         which_pred: chain supplying K1_pred -- 'ast_sampler' (astrometry only)
-                    or 'ast_rv_sampler' (joint)
-        which_meas: chain supplying K1 -- 'rv_sampler' (RVs only) or
-                    'ast_rv_sampler' (joint)
+                    or 'ast_sb1_sampler' (joint)
+        which_meas: chain supplying K1 -- 'sb1_sampler' (RVs only) or
+                    'ast_sb1_sampler' (joint)
 
         The defaults compare the two fully independent fits, which share no
-        data. Passing 'ast_rv_sampler' to both is a consistency check within
+        data. Passing 'ast_sb1_sampler' to both is a consistency check within
         the joint chain
 
         legend_kwargs is passed through to ax.legend (e.g. loc, fontsize)
@@ -1291,42 +1577,60 @@ class AstrometricBinary:
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
 
-    def plot_rv_orbit(self, ax=None, savefig=None, which='rv_sampler',
+    def plot_rv_orbit(self, ax=None, savefig=None, which='sb1_sampler',
                       legend=False, tmin=None, tmax=None, nsamples=100,
-                      which_pred=None, model_color='xkcd:red',
-                      pred_color='xkcd:azure', data_color='black',
+                      which_pred=None, star1_color='black',
+                      star2_color='xkcd:red', sb1_model_color='xkcd:red',
+                      pred_color='xkcd:azure', markers_dict=None,
                       legend_kwargs=None):
 
         '''
-        Plot the single-lined RV model with the observed RVs, colored by
-        instrument. Each RV has the median offset of its offset_group
-        (from the which chain) subtracted, so all instruments are shown on
-        the reference instrument's velocity scale
+        Plot the RV model with the observed RVs, in binaryspectra's style.
+        Marker shape marks the instrument, and markers are hollow (white
+        fill) with a colored edge and matching error bars
 
-        which_pred, if given ('ast_sampler' or 'ast_rv_sampler'), overlays
+        Colors: star 1's RVs are star1_color (black). For an SB1 the model
+        curves are sb1_model_color (red). For an SB2 color marks the star:
+        star 1's model curves and RVs are star1_color (black) and star 2's
+        are star2_color (red). Each RV has the median offset of its
+        offset_group (from the which chain) subtracted, so all instruments
+        are shown on the reference instrument's velocity scale
+
+        For an SB2 chain (sb2_sampler or ast_sb2_sampler, which have a K2
+        column) star 2's model and RVs (RV2) are drawn too, with the same
+        instrument offsets subtracted. which_pred only ever predicts star 1
+
+        markers_dict is {instrument: marker}; the default gives each
+        instrument in self.instrument_list (most RVs first) one of
+        plotutils.create_markers_dict's markers
+
+        which_pred, if given ('ast_sampler' or 'ast_sb1_sampler'), overlays
         the RV curve predicted by that chain's astrometric orbit for a dark
         companion: K1_pred in place of K1 (see _get_ast_mcmc_chain), with
-        P, ecc, phi_p, and omega from the same sample. gamma is the sample's
-        fitted value if the chain has one (ast_rv_sampler) and 0 otherwise
-        (ast_sampler), so the astrometry-only prediction is centered on zero
-        rather than on the data
+        P, ecc, phi_p, and omega from the same sample, drawn in pred_color.
+        gamma is the sample's fitted value if the chain has one and 0
+        otherwise (ast_sampler), so the astrometry-only prediction is
+        centered on zero rather than on the data
 
         Astrometry alone only fixes omega mod pi, and the wrong branch
         mirrors the RV curve, so each predicted sample's omega is put on the
         branch nearest the median omega of the fitted chain (which). That
         uses the RVs to break a binary degeneracy, not to set the amplitude
 
-        model_color and pred_color set the fitted and predicted curve
-        families. data_color is either one color for all RV points or a dict
-        {instrument: color}; instruments missing from the dict are drawn black
-
+        legend=True adds a legend of the instruments only (loc='lower left'
+        by default); the model curves aren't listed. For an SB2 each
+        instrument's entry shows its star 1 and star 2 markers side by side.
         legend_kwargs is passed through to ax.legend (e.g. loc, fontsize)
-        on top of the defaults when legend=True
+        on top of the defaults
         '''
 
         fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(10, 6))
 
         rv_samples, lnprob = self.get_mcmc_chain(which=which)
+        sb2 = 'K2' in rv_samples.columns
+
+        if markers_dict is None:
+            markers_dict = plotutils.create_markers_dict(list(self.instrument_list))
 
         if tmin is None:
             tmin = self.df_rv.JD.min() - 0.1*rv_samples.period.median()
@@ -1339,7 +1643,13 @@ class AstrometricBinary:
             model = mcmc_functions.rv_model(
                     t_grid, sample.K1, sample.gamma, sample.phi_p,
                     sample.x, sample.y, sample.period)
-            ax.plot(t_grid, model, color=model_color, lw=1, alpha=0.2, zorder=1)
+            ax.plot(t_grid, model, color=star1_color if sb2 else sb1_model_color,
+                    lw=1, alpha=0.2, zorder=1)
+            if sb2:
+                model2 = mcmc_functions.rv_model(
+                        t_grid, -sample.K2, sample.gamma, sample.phi_p,
+                        sample.x, sample.y, sample.period)
+                ax.plot(t_grid, model2, color=star2_color, lw=1, alpha=0.2, zorder=1)
 
         if which_pred is not None:
 
@@ -1373,48 +1683,49 @@ class AstrometricBinary:
             rv_offsets.append(rv_samples[col].median())
         rv_offsets = np.array(rv_offsets)
 
-        data_handles = []
-        for instrument, df_instrument in self.df_rv.groupby('Instrument'):
-            if isinstance(data_color, dict):
-                color = data_color.get(instrument, 'black')
-            else:
-                color = data_color
-            rv_corrected = ( df_instrument.RV1.values -
+        #hollow markers with a colored edge, binaryspectra style
+        def _plot_rvs(df_instrument, rv_col, err_col, color, marker):
+            rv_corrected = ( df_instrument[rv_col].values -
                              rv_offsets[df_instrument.offset_group.values] )
-            eb = ax.errorbar(df_instrument.JD, rv_corrected,
-                             yerr=df_instrument.RV1_err,
-                             marker='o', color=color, ls='',
-                             alpha=0.8,
-                             label=instrument, zorder=2)
-            data_handles.append(eb)
+            return ax.errorbar(df_instrument.JD, rv_corrected,
+                               yerr=df_instrument[err_col],
+                               color='white', markeredgecolor=color, mew=2,
+                               ecolor=color, marker=marker, ls='', zorder=2)
+
+        data_handles = []
+        data_labels = []
+        for instrument in self.instrument_list:
+            df_instrument = self.df_rv[self.df_rv.Instrument == instrument]
+            marker = markers_dict[instrument]
+            e1 = _plot_rvs(df_instrument, 'RV1', 'RV1_err', star1_color, marker)
+            if sb2:
+                e2 = _plot_rvs(df_instrument, 'RV2', 'RV2_err', star2_color, marker)
+                data_handles.append((e1, e2))
+            else:
+                data_handles.append(e1)
+            data_labels.append(instrument)
 
         ax.set_xlim(tmin, tmax)
         ax.set_xlabel(r'$\rm{JD} - ' + f'{DR4_REF_JD:.3f}' + r'\ \rm{[d]}$', fontsize=25)
         ax.set_ylabel(r'$\rm{RV}\ \rm{[km/s]}$', fontsize=25)
 
         if legend:
-            #proxy handles so the legend lines are drawn at full opacity,
-            #while the plotted posterior draws stay translucent
-            fit_label = 'RV+Ast model' if which == 'ast_rv_sampler' else 'RV model'
-            handles = [ Line2D([], [], color=model_color, lw=2, label=fit_label) ]
-            if which_pred is not None:
-                handles.append(Line2D([], [], color=pred_color, lw=2,
-                                      label='Predicted RV model\n' + r'$(\epsilon=0)$'))
-            handles += data_handles
-
-            legend_defaults = dict(edgecolor='black', fontsize=15)
+            #instruments only -- the model curves are left to the caption
+            legend_defaults = dict(edgecolor='black', fontsize=15, loc='lower left')
             if legend_kwargs is not None:
                 legend_defaults.update(legend_kwargs)
-            ax.legend(handles=handles, **legend_defaults)
+            ax.legend(data_handles, data_labels,
+                      handler_map={tuple: HandlerTuple(ndivide=None)},
+                      **legend_defaults)
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
 
-    def plot_flux_ratio(self, which='ast_rv_sampler', ax=None, savefig=None,
+    def plot_flux_ratio(self, which='ast_sb1_sampler', ax=None, savefig=None,
                         nbins=50, color=None, xlim=None, legend_kwargs=None):
 
         '''
         Posterior of the flux ratio eps=F2/F1 from the joint chain, for the
-        primary mass set with set_M1 (see _get_ast_rv_mcmc_chain for the
+        primary mass set with set_M1 (see _get_ast_sb1_mcmc_chain for the
         derivation). eps=0 is a dark companion; eps<0 is unphysical and means
         the RV a1 falls short of the astrometric a0 (K1 < K1_pred) -- those
         samples are kept, since a posterior piling up there is the signal
@@ -1427,7 +1738,9 @@ class AstrometricBinary:
         on top of the defaults
         '''
 
-        if self._M1 is None:
+        #The ast_sb1_sampler chain only has eps once M1 is set; the
+        #ast_sb2_sampler chain always does (its masses come from K2)
+        if which == 'ast_sb1_sampler' and self._M1 is None:
             raise ValueError('M1 not set -- call set_M1(value, err) first')
 
         samples, _ = self.get_mcmc_chain(which=which)
@@ -1479,18 +1792,18 @@ class AstrometricBinary:
 
         '''
         Overlay the posterior corner plots of several samplers (e.g.
-        ['ast_sampler', 'rv_sampler', 'ast_rv_sampler']) on a shared grid, to
+        ['ast_sampler', 'sb1_sampler', 'ast_sb1_sampler']) on a shared grid, to
         check that the individual and joint fits agree
 
         params defaults to the intersection of the requested chains' columns
         (only what every requested sampler actually constrains), unlike
-        plot_ast_corner/plot_rv_corner/plot_ast_rv_corner's fixed defaults --
+        plot_ast_corner/plot_sb1_corner/plot_ast_sb1_corner's fixed defaults --
         pass params explicitly for anything broader; any chain missing a
         requested column is silently skipped in that panel rather than raising
 
         note: the 'omega' column means different things in different chains
         -- the TI-implied value in ast_sampler, the free RV parameter in
-        rv_sampler and ast_rv_sampler (see mcmc_functions.lnprior_ast_rv) --
+        sb1_sampler and ast_sb1_sampler (see mcmc_functions.lnprior_ast_sb1) --
         so overlaying it across sampler types is a real comparison, but not
         of literally the same estimator
         '''

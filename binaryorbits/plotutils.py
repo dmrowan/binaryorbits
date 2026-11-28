@@ -11,6 +11,20 @@ import numpy as np
 #Duplicated from binaryspectra.plotutils/utils, so this file has no external
 #dependency on binaryspectra. fig_init drops the brokenaxes branch
 
+def create_markers_dict(instrument_list):
+
+    '''
+    {instrument: marker} with one marker shape per instrument, in the order
+    given -- same markers as binaryspectra.plotutils.create_markers_dict
+    '''
+
+    markers = ['o', 's', 'd', 'h', 'D', 'p', '*']
+    if len(instrument_list) > len(markers):
+        raise ValueError(f'Not enough default markers ({len(markers)}) for given '
+                         f'instrument list ({len(instrument_list)}) -- pass markers_dict')
+
+    return dict(zip(instrument_list, markers[:len(instrument_list)]))
+
 def plotparams(ax, labelsize=15):
 
     if isinstance(ax, np.ndarray):

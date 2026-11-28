@@ -29,6 +29,11 @@ rather than fit twice. omega is its own free parameter
 because astrometry alone can't tell omega from omega+pi (Omega and omega
 both shift by pi and produce the same A, B, F, G) -- RV breaks that
 degeneracy, so the prior only ties omega to the TI-implied value mod pi
+
+The double-lined (SB2) models add K2 right after K1: theta = (K1, K2,
+gamma, phi_p, x, y, period, *rv_offsets) for RVs alone, and the 12-parameter
+ast theta + (K1, K2, gamma, omega, *rv_offsets) for the joint fit. Star 2
+shares the orbit, gamma, and instrument offsets and moves with -K2
 """
 
 def package_ast_data(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
@@ -225,7 +230,7 @@ def rv_model(t, K1, gamma, phi_p, x, y, period):
 
     return gamma + K1*(cosw*cosf - sinw*sinf + ecc*cosw)
 
-def lnlike_rv(theta, t, rv, rv_err, offset_group):
+def lnlike_sb1(theta, t, rv, rv_err, offset_group):
 
     K1, gamma, phi_p, x, y, period = theta[:6]
     rv_offsets = theta[6:]
@@ -240,7 +245,7 @@ def lnlike_rv(theta, t, rv, rv_err, offset_group):
 
     return -0.5*np.sum(((rv-model)/rv_err)**2)
 
-def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9,
+def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
                rv_offset_sigma=1.5):
 
     K1 = theta[0]
@@ -270,15 +275,15 @@ def lnprior_rv(theta, period_min=10, period_max=1e4, ecc_max=0.9,
 
     return lp
 
-def lnprob_rv(theta, t, rv, rv_err, offset_group, period_min=10, period_max=1e4,
+def lnprob_sb1(theta, t, rv, rv_err, offset_group, period_min=10, period_max=1e4,
               ecc_max=0.9, rv_offset_sigma=1.5):
 
-    lp = lnprior_rv(theta, period_min=period_min, period_max=period_max,
+    lp = lnprior_sb1(theta, period_min=period_min, period_max=period_max,
                     ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma)
     if np.isinf(lp):
         return -np.inf
 
-    like = lnlike_rv(theta, t, rv, rv_err, offset_group)
+    like = lnlike_sb1(theta, t, rv, rv_err, offset_group)
     if not np.isfinite(like):
         return -np.inf
 
@@ -291,7 +296,7 @@ def _omega_from_thiele_innes(A, B, F, G):
     #w = (wp+wm)/2 construction as gaiamock.get_Campbell_elements, wrapped
     #to [0, 2*pi). That function always reports Omega in [0, pi) by adding
     #pi to both w and Omega when Omega<0 -- an arbitrary convention, since
-    #(Omega, w) and (Omega+pi, w+pi) give identical A, B, F, G. lnprior_ast_rv
+    #(Omega, w) and (Omega+pi, w+pi) give identical A, B, F, G. lnprior_ast_sb1
     #accounts for this by tying the RV omega to this value mod pi, not mod 2pi
     wp_minus_Omega = np.arctan2(B - F, A + G)
     wm_minus_Omega = np.arctan2(-B - F, A - G)
@@ -313,7 +318,7 @@ def _wrapped_angle_diff(a, b, period):
         d -= period
     return d
 
-def lnlike_ast_rv(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
+def lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
 
     like_ast = lnlike_ast(theta[:12], ast_data, c_funcs, reject_outlier=reject_outlier)
     if not np.isfinite(like_ast):
@@ -327,13 +332,13 @@ def lnlike_ast_rv(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
 
     t_rv, rv, rv_err, offset_group = rv_data
     theta_rv = np.concatenate([[K1, gamma, phi_p, x, y, period], theta[15:]])
-    like_rv = lnlike_rv(theta_rv, t_rv, rv, rv_err, offset_group)
+    like_rv = lnlike_sb1(theta_rv, t_rv, rv, rv_err, offset_group)
     if not np.isfinite(like_rv):
         return -np.inf
 
     return like_ast + like_rv
 
-def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
+def lnprior_ast_sb1(theta, period_min=10, period_max=1e4,
                    parallax_mu=None, parallax_sigma=None,
                    omega_tol=0.2, rv_offset_sigma=1.5):
 
@@ -343,7 +348,7 @@ def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
     elements (theta[8:12]), mod pi -- see _omega_from_thiele_innes
 
     rv_offset_sigma sets the prior on the RV offsets
-    (theta[15:]), as in lnprior_rv
+    (theta[15:]), as in lnprior_sb1
     '''
 
     lp = lnprior_ast(theta[:12], period_min=period_min, period_max=period_max,
@@ -371,20 +376,131 @@ def lnprior_ast_rv(theta, period_min=10, period_max=1e4,
 
     return lp
 
-def lnprob_ast_rv(theta, ast_data, rv_data, c_funcs,
+def lnprob_ast_sb1(theta, ast_data, rv_data, c_funcs,
                   period_min=10, period_max=1e4,
                   parallax_mu=None, parallax_sigma=None,
                   omega_tol=0.2, reject_outlier=False,
                   rv_offset_sigma=1.5):
 
-    lp = lnprior_ast_rv(theta, period_min=period_min, period_max=period_max,
+    lp = lnprior_ast_sb1(theta, period_min=period_min, period_max=period_max,
                         parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
                         omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma)
     if np.isinf(lp):
         return -np.inf
 
-    like = lnlike_ast_rv(theta, ast_data, rv_data, c_funcs,
+    like = lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs,
                          reject_outlier=reject_outlier)
+    if not np.isfinite(like):
+        return -np.inf
+
+    return lp+like
+
+def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2):
+
+    '''
+    Double-lined RV likelihood, theta = (K1, K2, gamma, phi_p, x, y, period,
+    *rv_offsets). Both stars share the orbit shape, gamma, and the per-
+    instrument offsets; star 2 moves with -K2. The Keplerian shape is solved
+    once and scaled by K1 and -K2, so this costs about the same as lnlike_sb1
+
+    mask1/mask2 pick the epochs with a measured RV1/RV2 -- an epoch where
+    the lines are blended can have one component missing (NaN), and it just
+    drops out of that star's term
+    '''
+
+    K1, K2, gamma, phi_p, x, y, period = theta[:7]
+    rv_offsets = theta[7:]
+
+    #unit-amplitude, zero-gamma Keplerian curve shared by both stars
+    shape = rv_model(t, 1.0, 0.0, phi_p, x, y, period)
+    if np.any(np.isnan(shape)):
+        return -np.inf
+
+    base = gamma + np.concatenate([[0.0], rv_offsets])[offset_group]
+
+    r1 = ((rv1 - (base + K1*shape))/rv1_err)[mask1]
+    r2 = ((rv2 - (base - K2*shape))/rv2_err)[mask2]
+
+    return -0.5*(np.dot(r1, r1) + np.dot(r2, r2))
+
+def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
+                rv_offset_sigma=1.5):
+
+    #Same priors as lnprior_sb1 on the SB1-shaped theta, plus K2 > 0
+    if not (theta[1] > 0):
+        return -np.inf
+
+    return lnprior_sb1(np.delete(theta, 1), period_min=period_min,
+                      period_max=period_max, ecc_max=ecc_max,
+                      rv_offset_sigma=rv_offset_sigma)
+
+def lnprob_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2,
+               period_min=10, period_max=1e4, ecc_max=0.9, rv_offset_sigma=1.5):
+
+    lp = lnprior_sb2(theta, period_min=period_min, period_max=period_max,
+                     ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma)
+    if np.isinf(lp):
+        return -np.inf
+
+    like = lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group,
+                      mask1, mask2)
+    if not np.isfinite(like):
+        return -np.inf
+
+    return lp+like
+
+def lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs, reject_outlier=False):
+
+    '''
+    theta = 12-parameter ast theta + (K1, K2, gamma, omega, *rv_offsets),
+    with period, ecc, and phi_p shared, as in lnlike_ast_sb1
+    '''
+
+    like_ast = lnlike_ast(theta[:12], ast_data, c_funcs, reject_outlier=reject_outlier)
+    if not np.isfinite(like_ast):
+        return -np.inf
+
+    period, ecc, phi_p = theta[5], theta[6], theta[7]
+    K1, K2, gamma, omega = theta[12], theta[13], theta[14], theta[15]
+
+    x = np.sqrt(ecc)*np.cos(omega)
+    y = np.sqrt(ecc)*np.sin(omega)
+
+    theta_sb2 = np.concatenate([[K1, K2, gamma, phi_p, x, y, period], theta[16:]])
+    like_rv = lnlike_sb2(theta_sb2, *sb2_data)
+    if not np.isfinite(like_rv):
+        return -np.inf
+
+    return like_ast + like_rv
+
+def lnprior_ast_sb2(theta, period_min=10, period_max=1e4,
+                    parallax_mu=None, parallax_sigma=None,
+                    omega_tol=0.2, rv_offset_sigma=1.5):
+
+    #Same priors as lnprior_ast_sb1 on the SB1-shaped theta (including the
+    #omega mod pi tie to the TI elements), plus K2 > 0
+    if not (theta[13] > 0):
+        return -np.inf
+
+    return lnprior_ast_sb1(np.delete(theta, 13), period_min=period_min,
+                          period_max=period_max, parallax_mu=parallax_mu,
+                          parallax_sigma=parallax_sigma, omega_tol=omega_tol,
+                          rv_offset_sigma=rv_offset_sigma)
+
+def lnprob_ast_sb2(theta, ast_data, sb2_data, c_funcs,
+                   period_min=10, period_max=1e4,
+                   parallax_mu=None, parallax_sigma=None,
+                   omega_tol=0.2, reject_outlier=False,
+                   rv_offset_sigma=1.5):
+
+    lp = lnprior_ast_sb2(theta, period_min=period_min, period_max=period_max,
+                         parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
+                         omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma)
+    if np.isinf(lp):
+        return -np.inf
+
+    like = lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs,
+                          reject_outlier=reject_outlier)
     if not np.isfinite(like):
         return -np.inf
 
