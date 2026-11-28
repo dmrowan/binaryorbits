@@ -80,7 +80,9 @@ CORNER_LABELS = {
         'M1_sin3i': r'$M_1\sin^3 i\ \rm{[M_\odot]}$',
         'M2_sin3i': r'$M_2\sin^3 i\ \rm{[M_\odot]}$',
         'a_rel': r'$a_{\rm{rel}}\ \rm{[AU]}$',
-        'eps_alt': r'$\epsilon_{\rm{alt}}=F_2/F_1$'}
+        'eps_alt': r'$\epsilon_{\rm{alt}}=F_2/F_1$',
+        'jitter1': r'$s_1\ \rm{[km/s]}$',
+        'jitter2': r'$s_2\ \rm{[km/s]}$'}
 
 CORNER_UNITS = {
         'ra_off': r'$\rm{[mas]}$',
@@ -121,7 +123,9 @@ CORNER_UNITS = {
         'M1_sin3i': r'$\rm{[M_\odot]}$',
         'M2_sin3i': r'$\rm{[M_\odot]}$',
         'a_rel': r'$\rm{[AU]}$',
-        'eps_alt': ''}
+        'eps_alt': '',
+        'jitter1': r'$\rm{[km/s]}$',
+        'jitter2': r'$\rm{[km/s]}$'}
 
 #Per-sampler label overrides: the joint chain carries both fM/fM_rv and
 #omega/omega_ast, so its generic labels are qualified to tell them apart
@@ -151,6 +155,8 @@ class AstrometricBinary:
     def __init__(self, source=None):
 
         self._burnin = {}
+        #whether each sampler was run with fit_jitter, read when building its chain
+        self._fit_jitter = {}
         self._lnprob_cutoff = {}
 
         #Primary mass estimate (Msun) and its 1-sigma uncertainty, set with
@@ -398,7 +404,7 @@ class AstrometricBinary:
 
         self.ast_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_sb1_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_sb1_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
                     **lnprob_kwargs):
 
         '''
@@ -408,6 +414,11 @@ class AstrometricBinary:
         One RV offset per instrument in self.offset_instruments[1:] is
         appended to theta, starting at zero. gamma is the reference
         instrument's systemic velocity. Offset walkers start with a 0.2 km/s spread
+
+        fit_jitter=True appends ln(jitter) to the end of theta. Its prior knee
+        jitter_sigma0 is the median RV1_err, which is also where its walkers
+        start, and jitter_max (5 km/s unless given in lnprob_kwargs) caps it.
+        The other RV fits work the same way, with one jitter per star for SB2
         '''
 
         K1, gamma, phi_p, ecc, omega, period = guess
@@ -416,6 +427,11 @@ class AstrometricBinary:
 
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([[K1, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
+
+        lnprob_kwargs['fit_jitter'] = fit_jitter
+        if fit_jitter:
+            lnprob_kwargs['jitter_sigma0'] = np.median(self.df_rv.RV1_err.values)
+            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
 
         lnprob_kwargs.setdefault('period_min', 10)
         lnprob_kwargs.setdefault('period_max', 1e4)
@@ -426,6 +442,8 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[6:] = 0.2
+        if fit_jitter:
+            scale[-1] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -433,7 +451,9 @@ class AstrometricBinary:
             while np.isinf(mcmc_functions.lnprior_sb1(
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'])):
+                    period_max=lnprob_kwargs['period_max'],
+                    fit_jitter=fit_jitter,
+                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
@@ -444,9 +464,10 @@ class AstrometricBinary:
                 args=rv_data,
                 kwargs=lnprob_kwargs)
 
+        self._fit_jitter['sb1_sampler'] = fit_jitter
         self.sb1_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_ast_sb1_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_ast_sb1_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
                         **lnprob_kwargs):
 
         '''
@@ -474,6 +495,11 @@ class AstrometricBinary:
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([self.p0, [K1, gamma, omega], np.zeros(n_offsets)])
 
+        lnprob_kwargs['fit_jitter'] = fit_jitter
+        if fit_jitter:
+            lnprob_kwargs['jitter_sigma0'] = np.median(self.df_rv.RV1_err.values)
+            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+
         lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
         lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
@@ -492,6 +518,8 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[15:] = 0.2
+        if fit_jitter:
+            scale[-1] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -500,7 +528,9 @@ class AstrometricBinary:
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
                     period_max=lnprob_kwargs['period_max'],
-                    omega_tol=lnprob_kwargs['omega_tol'])):
+                    omega_tol=lnprob_kwargs['omega_tol'],
+                    fit_jitter=fit_jitter,
+                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.ast_sb1_sampler = emcee.EnsembleSampler(
@@ -508,9 +538,10 @@ class AstrometricBinary:
                 args=(ast_data, rv_data, c_funcs),
                 kwargs=lnprob_kwargs)
 
+        self._fit_jitter['ast_sb1_sampler'] = fit_jitter
         self.ast_sb1_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
                      **lnprob_kwargs):
 
         '''
@@ -531,6 +562,13 @@ class AstrometricBinary:
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([[K1, K2, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
 
+        lnprob_kwargs['fit_jitter'] = fit_jitter
+        if fit_jitter:
+            _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
+            lnprob_kwargs['jitter_sigma0'] = [np.median(rv1_err[mask1]),
+                                              np.median(rv2_err[mask2])]
+            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+
         lnprob_kwargs.setdefault('period_min', 10)
         lnprob_kwargs.setdefault('period_max', 1e4)
         lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
@@ -539,6 +577,8 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[7:] = 0.2
+        if fit_jitter:
+            scale[-2:] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -546,7 +586,9 @@ class AstrometricBinary:
             while np.isinf(mcmc_functions.lnprior_sb2(
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'])):
+                    period_max=lnprob_kwargs['period_max'],
+                    fit_jitter=fit_jitter,
+                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.sb2_sampler = emcee.EnsembleSampler(
@@ -554,9 +596,10 @@ class AstrometricBinary:
                 args=sb2_data,
                 kwargs=lnprob_kwargs)
 
+        self._fit_jitter['sb2_sampler'] = fit_jitter
         self.sb2_sampler.run_mcmc(pos, niters, progress=True)
 
-    def run_ast_sb2_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_ast_sb2_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
                          **lnprob_kwargs):
 
         '''
@@ -579,6 +622,13 @@ class AstrometricBinary:
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([self.p0, [K1, K2, gamma, omega], np.zeros(n_offsets)])
 
+        lnprob_kwargs['fit_jitter'] = fit_jitter
+        if fit_jitter:
+            _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
+            lnprob_kwargs['jitter_sigma0'] = [np.median(rv1_err[mask1]),
+                                              np.median(rv2_err[mask2])]
+            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+
         lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
         lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
@@ -593,6 +643,8 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[16:] = 0.2
+        if fit_jitter:
+            scale[-2:] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
@@ -601,7 +653,9 @@ class AstrometricBinary:
                     pos[i],
                     period_min=lnprob_kwargs['period_min'],
                     period_max=lnprob_kwargs['period_max'],
-                    omega_tol=lnprob_kwargs['omega_tol'])):
+                    omega_tol=lnprob_kwargs['omega_tol'],
+                    fit_jitter=fit_jitter,
+                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.ast_sb2_sampler = emcee.EnsembleSampler(
@@ -609,6 +663,7 @@ class AstrometricBinary:
                 args=(ast_data, sb2_data, c_funcs),
                 kwargs=lnprob_kwargs)
 
+        self._fit_jitter['ast_sb2_sampler'] = fit_jitter
         self.ast_sb2_sampler.run_mcmc(pos, niters, progress=True)
 
     def get_burnin(self, which='ast_sampler'):
@@ -712,7 +767,10 @@ class AstrometricBinary:
         with open(outfile, 'wb') as p:
             pickle.dump((samples, lnprob), p)
 
-    def load_mcmc_chain(self, infile, which='ast_sampler'):
+    def load_mcmc_chain(self, infile, which='ast_sampler', fit_jitter=False):
+
+        #fit_jitter says whether the saved chain was run with fit_jitter
+        self._fit_jitter[which] = fit_jitter
 
         with open(infile, 'rb') as p:
             samples, lnprob = pickle.load(p)
@@ -809,7 +867,10 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_sb1+self._rv_offset_cols())
+        jitter_cols = ['ln_jitter1'] if self._fit_jitter.get(which, False) else []
+        rv_samples = pd.DataFrame(samples, columns=mcmc_cols_sb1+self._rv_offset_cols()+jitter_cols)
+        for col in jitter_cols:
+            rv_samples[col[3:]] = np.exp(rv_samples[col].values)   #jitter in km/s
 
         rv_samples['ecc'] = ( np.square(rv_samples.x.values) +
                               np.square(rv_samples.y.values) )
@@ -899,7 +960,10 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        ast_sb1_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb1+self._rv_offset_cols())
+        jitter_cols = ['ln_jitter1'] if self._fit_jitter.get(which, False) else []
+        ast_sb1_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb1+self._rv_offset_cols()+jitter_cols)
+        for col in jitter_cols:
+            ast_sb1_samples[col[3:]] = np.exp(ast_sb1_samples[col].values)   #jitter in km/s
 
         ast_sb1_samples = self._add_joint_derived(ast_sb1_samples)
 
@@ -946,7 +1010,10 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_sb2+self._rv_offset_cols())
+        jitter_cols = ['ln_jitter1', 'ln_jitter2'] if self._fit_jitter.get(which, False) else []
+        sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_sb2+self._rv_offset_cols()+jitter_cols)
+        for col in jitter_cols:
+            sb2_samples[col[3:]] = np.exp(sb2_samples[col].values)   #jitter in km/s
 
         sb2_samples['ecc'] = ( np.square(sb2_samples.x.values) +
                                np.square(sb2_samples.y.values) )
@@ -1001,7 +1068,10 @@ class AstrometricBinary:
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
-        ast_sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb2+self._rv_offset_cols())
+        jitter_cols = ['ln_jitter1', 'ln_jitter2'] if self._fit_jitter.get(which, False) else []
+        ast_sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb2+self._rv_offset_cols()+jitter_cols)
+        for col in jitter_cols:
+            ast_sb2_samples[col[3:]] = np.exp(ast_sb2_samples[col].values)   #jitter in km/s
 
         ast_sb2_samples = self._add_joint_derived(ast_sb2_samples)
 
@@ -1405,6 +1475,8 @@ class AstrometricBinary:
             params = list(DEFAULT_CORNER_PARAMS[which])
             if which != 'ast_sampler':
                 params = params + self._rv_offset_cols()
+            if self._fit_jitter.get(which, False):
+                params = params + [ c for c in ('jitter1', 'jitter2') if c in samples.columns ]
 
         labels_dict = dict(CORNER_LABELS)
         labels_dict.update(CORNER_LABEL_OVERRIDES.get(which, {}))
@@ -1582,7 +1654,7 @@ class AstrometricBinary:
                       which_pred=None, star1_color='black',
                       star2_color='xkcd:red', sb1_model_color='xkcd:red',
                       pred_color='xkcd:azure', markers_dict=None,
-                      legend_kwargs=None):
+                      legend_kwargs=None, include_jitter=False):
 
         '''
         Plot the RV model with the observed RVs, in binaryspectra's style.
@@ -1622,12 +1694,19 @@ class AstrometricBinary:
         instrument's entry shows its star 1 and star 2 markers side by side.
         legend_kwargs is passed through to ax.legend (e.g. loc, fontsize)
         on top of the defaults
+
+        include_jitter=True draws the error bars with the median jitter of
+        the which chain added in quadrature (jitter1 for RV1, jitter2 for
+        RV2); the chain must have been run with fit_jitter
         '''
 
         fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(10, 6))
 
         rv_samples, lnprob = self.get_mcmc_chain(which=which)
         sb2 = 'K2' in rv_samples.columns
+
+        if include_jitter and not self._fit_jitter.get(which, False):
+            raise ValueError(f'{which} was not run with fit_jitter')
 
         if markers_dict is None:
             markers_dict = plotutils.create_markers_dict(list(self.instrument_list))
@@ -1684,11 +1763,14 @@ class AstrometricBinary:
         rv_offsets = np.array(rv_offsets)
 
         #hollow markers with a colored edge, binaryspectra style
-        def _plot_rvs(df_instrument, rv_col, err_col, color, marker):
+        def _plot_rvs(df_instrument, rv_col, err_col, color, marker, jitter_col):
             rv_corrected = ( df_instrument[rv_col].values -
                              rv_offsets[df_instrument.offset_group.values] )
+            rv_err = df_instrument[err_col].values
+            if include_jitter:
+                rv_err = np.sqrt(rv_err**2 + rv_samples[jitter_col].median()**2)
             return ax.errorbar(df_instrument.JD, rv_corrected,
-                               yerr=df_instrument[err_col],
+                               yerr=rv_err,
                                color='white', markeredgecolor=color, mew=2,
                                ecolor=color, marker=marker, ls='', zorder=2)
 
@@ -1697,9 +1779,9 @@ class AstrometricBinary:
         for instrument in self.instrument_list:
             df_instrument = self.df_rv[self.df_rv.Instrument == instrument]
             marker = markers_dict[instrument]
-            e1 = _plot_rvs(df_instrument, 'RV1', 'RV1_err', star1_color, marker)
+            e1 = _plot_rvs(df_instrument, 'RV1', 'RV1_err', star1_color, marker, 'jitter1')
             if sb2:
-                e2 = _plot_rvs(df_instrument, 'RV2', 'RV2_err', star2_color, marker)
+                e2 = _plot_rvs(df_instrument, 'RV2', 'RV2_err', star2_color, marker, 'jitter2')
                 data_handles.append((e1, e2))
             else:
                 data_handles.append(e1)
@@ -1717,6 +1799,63 @@ class AstrometricBinary:
             ax.legend(data_handles, data_labels,
                       handler_map={tuple: HandlerTuple(ndivide=None)},
                       **legend_defaults)
+
+        return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def plot_rv_residuals(self, ax=None, savefig=None, which='sb1_sampler',
+                          include_jitter=False, star1_color='black',
+                          star2_color='xkcd:red', markers_dict=None):
+
+        '''
+        Plot the RV residuals (data - model) of the adopted solution vs time,
+        in km/s, the RV counterpart of plot_ast_residuals. The model is the
+        median of the which chain (get_orbit_solution), including its median
+        instrument offsets
+
+        Markers and colors follow plot_rv_orbit: marker shape is the
+        instrument, star 1 is star1_color and, for an SB2 chain, star 2 is
+        star2_color. include_jitter=True adds the median jitter to the error
+        bars in quadrature, as in plot_rv_orbit
+        '''
+
+        fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(10, 5))
+
+        if include_jitter and not self._fit_jitter.get(which, False):
+            raise ValueError(f'{which} was not run with fit_jitter')
+
+        sol = self.get_orbit_solution(which=which)
+        sb2 = 'K2' in sol.index
+
+        if markers_dict is None:
+            markers_dict = plotutils.create_markers_dict(list(self.instrument_list))
+
+        rv_offsets = np.array([0.0] + [ sol[col] for col in self._rv_offset_cols() ])
+
+        def _plot_resids(df_instrument, rv_col, err_col, K, color, marker, jitter_col):
+            model = mcmc_functions.rv_model(
+                    df_instrument.JD.values.astype(float), K, sol.gamma,
+                    sol.phi_p, sol.x, sol.y, sol.period)
+            model = model + rv_offsets[df_instrument.offset_group.values]
+            rv_err = df_instrument[err_col].values
+            if include_jitter:
+                rv_err = np.sqrt(rv_err**2 + sol[jitter_col]**2)
+            ax.errorbar(df_instrument.JD, df_instrument[rv_col].values - model,
+                        yerr=rv_err, color='white', markeredgecolor=color, mew=2,
+                        ecolor=color, marker=marker, ls='', zorder=2)
+
+        ax.axhline(0, color='gray', lw=1, ls='--', zorder=1)
+
+        for instrument in self.instrument_list:
+            df_instrument = self.df_rv[self.df_rv.Instrument == instrument]
+            marker = markers_dict[instrument]
+            _plot_resids(df_instrument, 'RV1', 'RV1_err', sol.K1, star1_color,
+                         marker, 'jitter1')
+            if sb2:
+                _plot_resids(df_instrument, 'RV2', 'RV2_err', -sol.K2, star2_color,
+                             marker, 'jitter2')
+
+        ax.set_xlabel(r'$\rm{JD} - ' + f'{DR4_REF_JD:.3f}' + r'\ \rm{[d]}$', fontsize=25)
+        ax.set_ylabel(r'$\rm{Residuals}\ \rm{[km/s]}$', fontsize=25)
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
 

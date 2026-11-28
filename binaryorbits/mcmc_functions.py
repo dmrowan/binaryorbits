@@ -34,6 +34,14 @@ The double-lined (SB2) models add K2 right after K1: theta = (K1, K2,
 gamma, phi_p, x, y, period, *rv_offsets) for RVs alone, and the 12-parameter
 ast theta + (K1, K2, gamma, omega, *rv_offsets) for the joint fit. Star 2
 shares the orbit, gamma, and instrument offsets and moves with -K2
+
+With fit_jitter=True, ln(jitter) in km/s is appended to the end of theta:
+one term for the SB1 models, two (star 1, star 2) for the SB2 models. The
+jitter s is added to the RV errors in quadrature, with the ln(variance)
+normalization term kept. Its prior is p(s) ~ 1/sqrt(s^2 + sigma0^2),
+uniform below sigma0 (the median RV error) and log-uniform above it, capped
+at jitter_max. In ln(s) that is p ~ s/sqrt(s^2 + sigma0^2) after the
+Jacobian, so no lower bound is needed
 """
 
 def package_ast_data(t_ast_yr, psi, plx_factor, ast_obs, ast_err):
@@ -230,10 +238,10 @@ def rv_model(t, K1, gamma, phi_p, x, y, period):
 
     return gamma + K1*(cosw*cosf - sinw*sinf + ecc*cosw)
 
-def lnlike_sb1(theta, t, rv, rv_err, offset_group):
+def lnlike_sb1(theta, t, rv, rv_err, offset_group, fit_jitter=False):
 
     K1, gamma, phi_p, x, y, period = theta[:6]
-    rv_offsets = theta[6:]
+    rv_offsets = theta[6:-1] if fit_jitter else theta[6:]
 
     model = rv_model(t, K1, gamma, phi_p, x, y, period)
     if np.any(np.isnan(model)):
@@ -243,10 +251,15 @@ def lnlike_sb1(theta, t, rv, rv_err, offset_group):
     #instrument, which has offset_group 0 and no offset
     model = model + np.concatenate([[0.0], rv_offsets])[offset_group]
 
+    if fit_jitter:
+        var = rv_err**2 + np.exp(2*theta[-1])
+        return -0.5*np.sum((rv-model)**2/var + np.log(var))
+
     return -0.5*np.sum(((rv-model)/rv_err)**2)
 
 def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
-               rv_offset_sigma=1.5):
+               rv_offset_sigma=1.5, fit_jitter=False, jitter_sigma0=None,
+               jitter_max=5.0):
 
     K1 = theta[0]
     phi_p = theta[2]
@@ -266,24 +279,36 @@ def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     #Offsets get a Gaussian prior of width rv_offset_sigma (km/s) centered
     #on zero, with a hard bound at 10 km/s -- an offset near the bound
     #shows up in the posterior and means something else is wrong
+    rv_offsets = theta[6:-1] if fit_jitter else theta[6:]
+
     lp = 0.0
-    for rv_offset in theta[6:]:
+    for rv_offset in rv_offsets:
         if not (np.abs(rv_offset) <= 10):
             return -np.inf
         if rv_offset_sigma is not None:
             lp += -0.5*(rv_offset/rv_offset_sigma)**2
 
+    #ln(jitter) is the last entry of theta, jitter_sigma0 its prior knee
+    if fit_jitter:
+        ln_s = theta[-1]
+        if not (ln_s < np.log(jitter_max)):
+            return -np.inf
+        lp += ln_s - 0.5*np.log(np.exp(2*ln_s) + jitter_sigma0**2)
+
     return lp
 
 def lnprob_sb1(theta, t, rv, rv_err, offset_group, period_min=10, period_max=1e4,
-              ecc_max=0.9, rv_offset_sigma=1.5):
+              ecc_max=0.9, rv_offset_sigma=1.5, fit_jitter=False,
+              jitter_sigma0=None, jitter_max=5.0):
 
     lp = lnprior_sb1(theta, period_min=period_min, period_max=period_max,
-                    ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma)
+                    ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma,
+                    fit_jitter=fit_jitter, jitter_sigma0=jitter_sigma0,
+                    jitter_max=jitter_max)
     if np.isinf(lp):
         return -np.inf
 
-    like = lnlike_sb1(theta, t, rv, rv_err, offset_group)
+    like = lnlike_sb1(theta, t, rv, rv_err, offset_group, fit_jitter=fit_jitter)
     if not np.isfinite(like):
         return -np.inf
 
@@ -318,7 +343,8 @@ def _wrapped_angle_diff(a, b, period):
         d -= period
     return d
 
-def lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
+def lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs, reject_outlier=False,
+                   fit_jitter=False):
 
     like_ast = lnlike_ast(theta[:12], ast_data, c_funcs, reject_outlier=reject_outlier)
     if not np.isfinite(like_ast):
@@ -332,7 +358,8 @@ def lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
 
     t_rv, rv, rv_err, offset_group = rv_data
     theta_rv = np.concatenate([[K1, gamma, phi_p, x, y, period], theta[15:]])
-    like_rv = lnlike_sb1(theta_rv, t_rv, rv, rv_err, offset_group)
+    like_rv = lnlike_sb1(theta_rv, t_rv, rv, rv_err, offset_group,
+                         fit_jitter=fit_jitter)
     if not np.isfinite(like_rv):
         return -np.inf
 
@@ -340,7 +367,8 @@ def lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs, reject_outlier=False):
 
 def lnprior_ast_sb1(theta, period_min=10, period_max=1e4,
                    parallax_mu=None, parallax_sigma=None,
-                   omega_tol=0.2, rv_offset_sigma=1.5):
+                   omega_tol=0.2, rv_offset_sigma=1.5, fit_jitter=False,
+                   jitter_sigma0=None, jitter_max=5.0):
 
     '''
     omega_tol is a hard bound, in radians, on how far the free RV omega
@@ -368,11 +396,20 @@ def lnprior_ast_sb1(theta, period_min=10, period_max=1e4,
     if np.abs(_wrapped_angle_diff(omega, omega_ast, np.pi)) > omega_tol:
         return -np.inf
 
-    for rv_offset in theta[15:]:
+    rv_offsets = theta[15:-1] if fit_jitter else theta[15:]
+
+    for rv_offset in rv_offsets:
         if not (np.abs(rv_offset) <= 10):
             return -np.inf
         if rv_offset_sigma is not None:
             lp += -0.5*(rv_offset/rv_offset_sigma)**2
+
+    #ln(jitter) is the last entry of theta, as in lnprior_sb1
+    if fit_jitter:
+        ln_s = theta[-1]
+        if not (ln_s < np.log(jitter_max)):
+            return -np.inf
+        lp += ln_s - 0.5*np.log(np.exp(2*ln_s) + jitter_sigma0**2)
 
     return lp
 
@@ -380,22 +417,26 @@ def lnprob_ast_sb1(theta, ast_data, rv_data, c_funcs,
                   period_min=10, period_max=1e4,
                   parallax_mu=None, parallax_sigma=None,
                   omega_tol=0.2, reject_outlier=False,
-                  rv_offset_sigma=1.5):
+                  rv_offset_sigma=1.5, fit_jitter=False, jitter_sigma0=None,
+                  jitter_max=5.0):
 
     lp = lnprior_ast_sb1(theta, period_min=period_min, period_max=period_max,
                         parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
-                        omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma)
+                        omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma,
+                        fit_jitter=fit_jitter, jitter_sigma0=jitter_sigma0,
+                        jitter_max=jitter_max)
     if np.isinf(lp):
         return -np.inf
 
     like = lnlike_ast_sb1(theta, ast_data, rv_data, c_funcs,
-                         reject_outlier=reject_outlier)
+                         reject_outlier=reject_outlier, fit_jitter=fit_jitter)
     if not np.isfinite(like):
         return -np.inf
 
     return lp+like
 
-def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2):
+def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2,
+               fit_jitter=False):
 
     '''
     Double-lined RV likelihood, theta = (K1, K2, gamma, phi_p, x, y, period,
@@ -406,10 +447,12 @@ def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2)
     mask1/mask2 pick the epochs with a measured RV1/RV2 -- an epoch where
     the lines are blended can have one component missing (NaN), and it just
     drops out of that star's term
+
+    With fit_jitter, theta ends with ln(jitter) for star 1, then star 2
     '''
 
     K1, K2, gamma, phi_p, x, y, period = theta[:7]
-    rv_offsets = theta[7:]
+    rv_offsets = theta[7:-2] if fit_jitter else theta[7:]
 
     #unit-amplitude, zero-gamma Keplerian curve shared by both stars
     shape = rv_model(t, 1.0, 0.0, phi_p, x, y, period)
@@ -418,38 +461,84 @@ def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2)
 
     base = gamma + np.concatenate([[0.0], rv_offsets])[offset_group]
 
+    if fit_jitter:
+        r1 = (rv1 - (base + K1*shape))[mask1]
+        r2 = (rv2 - (base - K2*shape))[mask2]
+        var1 = rv1_err[mask1]**2 + np.exp(2*theta[-2])
+        var2 = rv2_err[mask2]**2 + np.exp(2*theta[-1])
+        return -0.5*(np.sum(r1**2/var1 + np.log(var1)) +
+                     np.sum(r2**2/var2 + np.log(var2)))
+
     r1 = ((rv1 - (base + K1*shape))/rv1_err)[mask1]
     r2 = ((rv2 - (base - K2*shape))/rv2_err)[mask2]
 
     return -0.5*(np.dot(r1, r1) + np.dot(r2, r2))
 
 def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
-                rv_offset_sigma=1.5):
+                rv_offset_sigma=1.5, fit_jitter=False, jitter_sigma0=None,
+                jitter_max=5.0):
 
-    #Same priors as lnprior_sb1 on the SB1-shaped theta, plus K2 > 0
-    if not (theta[1] > 0):
+    '''
+    Same priors as lnprior_sb1, plus K2 > 0. With fit_jitter, theta ends
+    with ln(jitter) for star 1 then star 2, and jitter_sigma0 is the pair
+    (sigma0_1, sigma0_2) of prior knees
+    '''
+
+    K1 = theta[0]
+    K2 = theta[1]
+    phi_p = theta[3]
+    x = theta[4]
+    y = theta[5]
+    period = theta[6]
+
+    if not (K1 > 0):
+        return -np.inf
+    if not (K2 > 0):
+        return -np.inf
+    if not (0 <= x**2+y**2 < ecc_max):
+        return -np.inf
+    if not (period_min <= period <= period_max):
+        return -np.inf
+    if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
 
-    return lnprior_sb1(np.delete(theta, 1), period_min=period_min,
-                      period_max=period_max, ecc_max=ecc_max,
-                      rv_offset_sigma=rv_offset_sigma)
+    rv_offsets = theta[7:-2] if fit_jitter else theta[7:]
+
+    lp = 0.0
+    for rv_offset in rv_offsets:
+        if not (np.abs(rv_offset) <= 10):
+            return -np.inf
+        if rv_offset_sigma is not None:
+            lp += -0.5*(rv_offset/rv_offset_sigma)**2
+
+    if fit_jitter:
+        for ln_s, sigma0 in zip(theta[-2:], jitter_sigma0):
+            if not (ln_s < np.log(jitter_max)):
+                return -np.inf
+            lp += ln_s - 0.5*np.log(np.exp(2*ln_s) + sigma0**2)
+
+    return lp
 
 def lnprob_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2,
-               period_min=10, period_max=1e4, ecc_max=0.9, rv_offset_sigma=1.5):
+               period_min=10, period_max=1e4, ecc_max=0.9, rv_offset_sigma=1.5,
+               fit_jitter=False, jitter_sigma0=None, jitter_max=5.0):
 
     lp = lnprior_sb2(theta, period_min=period_min, period_max=period_max,
-                     ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma)
+                     ecc_max=ecc_max, rv_offset_sigma=rv_offset_sigma,
+                     fit_jitter=fit_jitter, jitter_sigma0=jitter_sigma0,
+                     jitter_max=jitter_max)
     if np.isinf(lp):
         return -np.inf
 
     like = lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group,
-                      mask1, mask2)
+                      mask1, mask2, fit_jitter=fit_jitter)
     if not np.isfinite(like):
         return -np.inf
 
     return lp+like
 
-def lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs, reject_outlier=False):
+def lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs, reject_outlier=False,
+                   fit_jitter=False):
 
     '''
     theta = 12-parameter ast theta + (K1, K2, gamma, omega, *rv_offsets),
@@ -467,7 +556,7 @@ def lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs, reject_outlier=False):
     y = np.sqrt(ecc)*np.sin(omega)
 
     theta_sb2 = np.concatenate([[K1, K2, gamma, phi_p, x, y, period], theta[16:]])
-    like_rv = lnlike_sb2(theta_sb2, *sb2_data)
+    like_rv = lnlike_sb2(theta_sb2, *sb2_data, fit_jitter=fit_jitter)
     if not np.isfinite(like_rv):
         return -np.inf
 
@@ -475,32 +564,68 @@ def lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs, reject_outlier=False):
 
 def lnprior_ast_sb2(theta, period_min=10, period_max=1e4,
                     parallax_mu=None, parallax_sigma=None,
-                    omega_tol=0.2, rv_offset_sigma=1.5):
+                    omega_tol=0.2, rv_offset_sigma=1.5, fit_jitter=False,
+                    jitter_sigma0=None, jitter_max=5.0):
 
-    #Same priors as lnprior_ast_sb1 on the SB1-shaped theta (including the
-    #omega mod pi tie to the TI elements), plus K2 > 0
-    if not (theta[13] > 0):
+    '''
+    Same priors as lnprior_ast_sb1 (including the omega mod pi tie to the
+    TI elements), plus K2 > 0. With fit_jitter, theta ends with ln(jitter)
+    for star 1 then star 2, and jitter_sigma0 is the pair (sigma0_1, sigma0_2)
+    '''
+
+    lp = lnprior_ast(theta[:12], period_min=period_min, period_max=period_max,
+                     parallax_mu=parallax_mu, parallax_sigma=parallax_sigma)
+    if np.isinf(lp):
         return -np.inf
 
-    return lnprior_ast_sb1(np.delete(theta, 13), period_min=period_min,
-                          period_max=period_max, parallax_mu=parallax_mu,
-                          parallax_sigma=parallax_sigma, omega_tol=omega_tol,
-                          rv_offset_sigma=rv_offset_sigma)
+    K1 = theta[12]
+    K2 = theta[13]
+    omega = theta[15]
+
+    if not (K1 > 0):
+        return -np.inf
+    if not (K2 > 0):
+        return -np.inf
+
+    A, B, F, G = theta[8], theta[9], theta[10], theta[11]
+    omega_ast = _omega_from_thiele_innes(A, B, F, G)
+
+    if np.abs(_wrapped_angle_diff(omega, omega_ast, np.pi)) > omega_tol:
+        return -np.inf
+
+    rv_offsets = theta[16:-2] if fit_jitter else theta[16:]
+
+    for rv_offset in rv_offsets:
+        if not (np.abs(rv_offset) <= 10):
+            return -np.inf
+        if rv_offset_sigma is not None:
+            lp += -0.5*(rv_offset/rv_offset_sigma)**2
+
+    if fit_jitter:
+        for ln_s, sigma0 in zip(theta[-2:], jitter_sigma0):
+            if not (ln_s < np.log(jitter_max)):
+                return -np.inf
+            lp += ln_s - 0.5*np.log(np.exp(2*ln_s) + sigma0**2)
+
+    return lp
 
 def lnprob_ast_sb2(theta, ast_data, sb2_data, c_funcs,
                    period_min=10, period_max=1e4,
                    parallax_mu=None, parallax_sigma=None,
                    omega_tol=0.2, reject_outlier=False,
-                   rv_offset_sigma=1.5):
+                   rv_offset_sigma=1.5, fit_jitter=False, jitter_sigma0=None,
+                   jitter_max=5.0):
 
     lp = lnprior_ast_sb2(theta, period_min=period_min, period_max=period_max,
                          parallax_mu=parallax_mu, parallax_sigma=parallax_sigma,
-                         omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma)
+                         omega_tol=omega_tol, rv_offset_sigma=rv_offset_sigma,
+                         fit_jitter=fit_jitter, jitter_sigma0=jitter_sigma0,
+                         jitter_max=jitter_max)
     if np.isinf(lp):
         return -np.inf
 
     like = lnlike_ast_sb2(theta, ast_data, sb2_data, c_funcs,
-                          reject_outlier=reject_outlier)
+                          reject_outlier=reject_outlier, fit_jitter=fit_jitter)
     if not np.isfinite(like):
         return -np.inf
 
