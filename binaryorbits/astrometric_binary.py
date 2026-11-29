@@ -378,6 +378,49 @@ class AstrometricBinary:
 
         return self.p0
 
+    @staticmethod
+    def _init_walkers(p0, scale, nwalkers, lnprior, prior_args, lnprob, lnprob_args,
+                      max_tries=1000):
+
+        '''
+        Start nwalkers in a Gaussian ball of width scale around p0, redrawing
+        any walker whose posterior (prior and likelihood) is not finite
+
+        Raises ValueError if p0 itself has a non-finite prior or likelihood,
+        since no amount of redrawing around it is guaranteed to help, and
+        RuntimeError if a walker is still bad after max_tries redraws
+        '''
+
+        lp0 = lnprior(p0, *prior_args)
+        if not np.isfinite(lp0):
+            raise ValueError(
+                f"The starting point p0 is outside the prior (lnprior = {lp0}). "
+                "Common causes: an eccentricity at or above ecc_max, a period "
+                "outside [period_min, period_max], phi_p outside [0, 2pi], "
+                "a non-positive K or parallax, or, for the joint fits, an "
+                "omega guess more than omega_tol from the astrometric omega "
+                f"mod pi. p0 = {p0}")
+        if not np.isfinite(lnprob(p0, *lnprob_args)):
+            raise ValueError(
+                "The starting point p0 is inside the prior but its likelihood "
+                f"is not finite. p0 = {p0}")
+
+        ndim = len(p0)
+        pos = p0 + scale*np.random.randn(nwalkers, ndim)
+        for i in range(nwalkers):
+            for _ in range(max_tries):
+                if np.isfinite(lnprob(pos[i], *lnprob_args)):
+                    break
+                pos[i] = p0 + scale*np.random.randn(ndim)
+            else:
+                raise RuntimeError(
+                    f"Walker {i} still has a non-finite posterior after "
+                    f"{max_tries} redraws around p0; p0 is probably on a prior "
+                    "boundary in several parameters at once. Try a smaller "
+                    "pos_scatter or move p0 off the boundary")
+
+        return pos
+
     def run_ast_mcmc(self, niters=5000, nwalkers=48, pos_scatter=1e-3,
                      **lnprob_kwargs):
 
@@ -416,12 +459,9 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #a pos_scatter spread in lnP is a fractional pos_scatter spread in P
         scale[5] = pos_scatter
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
-
-        #Redraw any walkers that scattered outside the prior
-        for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast(pos[i], *prior_args)):
-                pos[i] = p0 + scale*np.random.randn(ndim)
+        pos = self._init_walkers(p0, scale, nwalkers,
+                mcmc_functions.lnprior_ast, prior_args,
+                mcmc_functions.lnprob_ast, lnprob_args)
 
         self.ast_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast,
@@ -483,12 +523,9 @@ class AstrometricBinary:
         scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
-
-        #Redraw any walkers that scattered outside the prior
-        for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_sb1(pos[i], *prior_args)):
-                pos[i] = p0 + scale*np.random.randn(ndim)
+        pos = self._init_walkers(p0, scale, nwalkers,
+                mcmc_functions.lnprior_sb1, prior_args,
+                mcmc_functions.lnprob_sb1, lnprob_args)
 
         self.sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb1,
@@ -562,12 +599,9 @@ class AstrometricBinary:
         scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
-
-        #Redraw any walkers that scattered outside the prior
-        for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast_sb1(pos[i], *prior_args)):
-                pos[i] = p0 + scale*np.random.randn(ndim)
+        pos = self._init_walkers(p0, scale, nwalkers,
+                mcmc_functions.lnprior_ast_sb1, prior_args,
+                mcmc_functions.lnprob_ast_sb1, lnprob_args)
 
         self.ast_sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb1,
@@ -623,12 +657,9 @@ class AstrometricBinary:
         scale[6] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
-
-        #Redraw any walkers that scattered outside the prior
-        for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_sb2(pos[i], *prior_args)):
-                pos[i] = p0 + scale*np.random.randn(ndim)
+        pos = self._init_walkers(p0, scale, nwalkers,
+                mcmc_functions.lnprior_sb2, prior_args,
+                mcmc_functions.lnprob_sb2, lnprob_args)
 
         self.sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb2,
@@ -693,12 +724,9 @@ class AstrometricBinary:
         scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
-
-        #Redraw any walkers that scattered outside the prior
-        for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast_sb2(pos[i], *prior_args)):
-                pos[i] = p0 + scale*np.random.randn(ndim)
+        pos = self._init_walkers(p0, scale, nwalkers,
+                mcmc_functions.lnprior_ast_sb2, prior_args,
+                mcmc_functions.lnprob_ast_sb2, lnprob_args)
 
         self.ast_sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb2,
