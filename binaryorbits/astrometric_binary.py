@@ -3,6 +3,7 @@
 from astropy.coordinates import get_body_barycentric
 from astropy.time import Time
 from astropy import units as u
+import arviz as az
 import corner
 import emcee
 import inspect
@@ -821,6 +822,120 @@ class AstrometricBinary:
         ax.set_ylabel('lnprob', fontsize=20)
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def check_mcmc_convergence(self, which='ast_sampler', rhat_max=1.05, ess_min=400,
+                               ntau_min=50, keep_frac=0.9, verbose=True):
+
+        '''
+        Convergence diagnostics for each sampled parameter of the which
+        sampler, after burnin:
+
+        tau   -- integrated autocorrelation time in steps (emcee)
+        n_tau -- n_steps/tau; emcee recommends the chain be > ~50 tau long
+        Rhat  -- rank-normalized split R-hat (arviz), treating each walker
+                 as a chain. Ensemble walkers aren't independent, so this is
+                 a weaker check for emcee than tau. Each walker is also short
+                 (n_tau/2 independent draws per split half), which keeps Rhat
+                 near 1 + 1/n_tau even when converged, hence the default
+                 rhat_max=1.05 rather than the 1.01 used for long chains
+        ESS   -- bulk effective sample size (arviz)
+
+        A parameter is converged if Rhat <= rhat_max, ESS >= ess_min, and
+        n_tau >= ntau_min. Walkers below the lnprob cutoff for more than
+        1-keep_frac of their steps are dropped before computing any of
+        these (stuck walkers would otherwise dominate Rhat)
+
+        Parameters are the sampled ones, in theta order, so they include the
+        RV offsets (rv_offset_<instrument>) and ln_jitter columns when the
+        sampler has them. Returns a DataFrame indexed by parameter name with
+        columns tau, n_tau, Rhat, ESS, converged, and fails (which checks
+        failed); verbose=True also prints it with a summary line
+        '''
+
+        #Full (n_steps, n_walkers, n_dim) chain, as in _get_flat_mcmc_samples
+        if hasattr(self, '_mcmc_chain_path'):
+            if which != self.loaded_samples_name:
+                raise NotImplementedError
+            lnprob = self.loaded_lnprob
+            samples = self.loaded_samples
+            if samples.ndim != 3:
+                raise ValueError('loaded chain is flattened (saved with full=False); '
+                                 'convergence needs the full chain')
+        else:
+            sampler = getattr(self, which)
+            lnprob = sampler.lnprobability.copy()
+            samples = sampler.get_chain(discard=0, thin=1)
+
+        burnin = self.get_burnin(which)
+        lnprob_cutoff = self.get_lnprob_cutoff(which)
+
+        samples = samples[burnin:, :, :]  #n_steps, n_walkers, n_dim
+        lnprob = lnprob[:, burnin:].T     #n_steps, n_walkers
+        n_steps, n_walkers, n_dim = samples.shape
+
+        #Keep walkers that are above the lnprob cutoff for at least keep_frac of the steps
+        frac_good = np.mean(lnprob > lnprob_cutoff, axis=0)
+        walkers_keep = np.where(frac_good >= keep_frac)[0]
+        if len(walkers_keep) < 2:
+            raise ValueError(f'only {len(walkers_keep)} walkers pass the lnprob cutoff; '
+                             'need at least 2')
+        samples = samples[:, walkers_keep, :]
+
+        #Parameter names: every chain getter puts the sampled columns first,
+        #in theta order, so this matches the jitter/offset setup of the run
+        param_names = list(self.get_mcmc_chain(which=which)[0].columns[:n_dim])
+
+        #Diagnostics. arviz takes (chain, draw) = (walker, step) arrays
+        #tol=0 turns off emcee's own chain-length warning; n_tau below reports it
+        tau = emcee.autocorr.integrated_time(samples, tol=0)
+        rhat = np.array([ float(az.rhat(samples[:, :, i].T)) for i in range(n_dim) ])
+        ess = np.array([ float(az.ess(samples[:, :, i].T)) for i in range(n_dim) ])
+
+        df_conv = pd.DataFrame({'tau': tau, 'n_tau': n_steps/tau, 'Rhat': rhat, 'ESS': ess},
+                               index=param_names)
+
+        fails = []
+        for name, row in df_conv.iterrows():
+            failed = []
+            if row.Rhat > rhat_max:
+                failed.append('Rhat')
+            if row.ESS < ess_min:
+                failed.append('ESS')
+            if row.n_tau < ntau_min:
+                failed.append('n_tau')
+            fails.append(','.join(failed))
+        df_conv['fails'] = fails
+        df_conv['converged'] = df_conv.fails == ''
+
+        if verbose:
+            fit_jitter = self._fit_jitter.get(which, False)
+            n_offsets = sum(name.startswith('rv_offset_') for name in param_names)
+            print(f'{which}: {n_steps} steps after burnin ({burnin}), '
+                  f'{len(walkers_keep)}/{n_walkers} walkers kept, '
+                  f'jitter={fit_jitter}, {n_offsets} RV offsets')
+            print(f'Thresholds: Rhat <= {rhat_max}, ESS >= {ess_min}, n_tau >= {ntau_min}')
+            print()
+
+            df_print = df_conv[['tau', 'n_tau', 'Rhat', 'ESS', 'fails']].copy()
+            df_print.index = [ ('* ' if f else '  ')+name for name, f in zip(df_print.index, df_print.fails) ]
+            print(df_print.to_string(formatters={'tau': '{:.1f}'.format,
+                                                 'n_tau': '{:.1f}'.format,
+                                                 'Rhat': '{:.4f}'.format,
+                                                 'ESS': '{:.0f}'.format}))
+            print()
+
+            if df_conv.converged.all():
+                print('CONVERGED: all parameters pass')
+            else:
+                bad = df_conv[~df_conv.converged]
+                details = []
+                for name, row in bad.iterrows():
+                    vals = { 'Rhat': f'Rhat={row.Rhat:.3f}', 'ESS': f'ESS={row.ESS:.0f}',
+                             'n_tau': f'n_tau={row.n_tau:.1f}' }
+                    details.append(f'{name} ({", ".join(vals[f] for f in row.fails.split(","))})')
+                print(f'NOT CONVERGED: {"; ".join(details)}')
+
+        return df_conv
 
     def get_mcmc_chain(self, which='ast_sampler'):
 
