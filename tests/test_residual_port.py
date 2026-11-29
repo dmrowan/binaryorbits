@@ -121,6 +121,21 @@ def test_residual_port_matches_c():
     assert compare() <= MAX_ULP
 
 
+def test_lnlike_ast_samples_lnP():
+
+    #the sampler's theta carries lnP in slot 5; lnlike_ast must exponentiate
+    #it before the model, matching the C chi2 evaluated with period in days
+    rng = np.random.default_rng(1)
+    _, arrays = next(datasets(rng))
+    ast_data = mcmc_functions.package_ast_data(*arrays)
+    for theta in random_thetas(rng, 200):
+        theta_ln = theta.copy()
+        theta_ln[5] = np.log(theta[5])
+        ref = c_residuals(*ast_data, theta)
+        assert np.isclose(mcmc_functions.lnlike_ast(theta_ln, ast_data),
+                          -0.5*np.dot(ref, ref), rtol=1e-12, atol=0)
+
+
 if __name__ == '__main__':
     worst = compare(verbose=True)
     print(f'worst case: {worst:.1f} ulp (limit {MAX_ULP})')

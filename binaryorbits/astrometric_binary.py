@@ -26,14 +26,22 @@ from .utils import gaiamock, c_funcs
 DR4_REF_JD = 2457936.875   # gaiamock.rescale_times_astrometry, data_release='dr4'
 AU_PER_DAY_KMS = (1*u.AU/u.day).to('km/s').value   # 1731.46 km/s
 
-mcmc_cols = ['ra_off', 'dec_off', 'plx', 'pmra', 'pmdec',
-             'period', 'ecc', 'phi_p', 'A', 'B', 'F', 'G']
+#The 12-parameter Thiele-Innes vector as gaiamock takes it, period in days.
+#self.p0 and the theta_array passed to gaiamock use this order
+ti_cols = ['ra_off', 'dec_off', 'plx', 'pmra', 'pmdec',
+           'period', 'ecc', 'phi_p', 'A', 'B', 'F', 'G']
 
-mcmc_cols_sb1 = ['K1', 'gamma', 'phi_p', 'x', 'y', 'period']
+#Sampled (theta) columns. Every sampler fits lnP = ln(period/day) with a
+#flat prior, i.e. log-uniform in period (see mcmc_functions); the chain
+#getters add a period column in days
+mcmc_cols = ['ra_off', 'dec_off', 'plx', 'pmra', 'pmdec',
+             'lnP', 'ecc', 'phi_p', 'A', 'B', 'F', 'G']
+
+mcmc_cols_sb1 = ['K1', 'gamma', 'phi_p', 'x', 'y', 'lnP']
 
 mcmc_cols_ast_sb1 = mcmc_cols + ['K1', 'gamma', 'omega']
 
-mcmc_cols_sb2 = ['K1', 'K2', 'gamma', 'phi_p', 'x', 'y', 'period']
+mcmc_cols_sb2 = ['K1', 'K2', 'gamma', 'phi_p', 'x', 'y', 'lnP']
 
 mcmc_cols_ast_sb2 = mcmc_cols + ['K1', 'K2', 'gamma', 'omega']
 
@@ -50,6 +58,7 @@ CORNER_LABELS = {
         'pmra': r'$\mu_{\alpha^*}\ \rm{[mas/yr]}$',
         'pmdec': r'$\mu_{\delta}\ \rm{[mas/yr]}$',
         'period': r'$P\ \rm{[d]}$',
+        'lnP': r'$\ln(P/\rm{d})$',
         'ecc': 'Ecc',
         'phi_p': r'$\phi_p\ \rm{[rad]}$',
         'phi_p_deg': r'$\phi_p\ \rm{[deg]}$',
@@ -93,6 +102,7 @@ CORNER_UNITS = {
         'pmra': r'$\rm{[mas/yr]}$',
         'pmdec': r'$\rm{[mas/yr]}$',
         'period': r'$[\rm{d}]$',
+        'lnP': '',
         'ecc': '',
         'phi_p': r'$[\rm{rad}]$',
         'phi_p_deg': r'$[\rm{deg}]$',
@@ -387,25 +397,31 @@ class AstrometricBinary:
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err)
 
+        #theta samples lnP in place of the period
+        p0 = self.p0.copy()
+        p0[5] = np.log(p0[5])
+
         #emcee gets every argument positionally: calling a numba function
         #with keywords from Python costs ~30 us per call. Binding to the
         #signature fills in defaults and rejects misspelled keys, and the
         #redraw below uses the same prior arguments as the sampler
         bound = inspect.signature(mcmc_functions.lnprob_ast.py_func).bind(
-                self.p0, ast_data, **lnprob_kwargs)
+                p0, ast_data, **lnprob_kwargs)
         bound.apply_defaults()
         lnprob_args = tuple(bound.arguments.values())[1:]
         prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
                 mcmc_functions.lnprior_ast.py_func).parameters)[1:])
 
-        ndim = len(self.p0)
-        scale = pos_scatter*np.maximum(np.abs(self.p0), 1e-2)
-        pos = self.p0 + scale*np.random.randn(nwalkers, ndim)
+        ndim = len(p0)
+        scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
+        #a pos_scatter spread in lnP is a fractional pos_scatter spread in P
+        scale[5] = pos_scatter
+        pos = p0 + scale*np.random.randn(nwalkers, ndim)
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
             while np.isinf(mcmc_functions.lnprior_ast(pos[i], *prior_args)):
-                pos[i] = self.p0 + scale*np.random.randn(ndim)
+                pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.ast_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast,
@@ -435,7 +451,7 @@ class AstrometricBinary:
         y = np.sqrt(ecc)*np.sin(omega)
 
         n_offsets = len(self.offset_instruments) - 1
-        p0 = np.concatenate([[K1, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
+        p0 = np.concatenate([[K1, gamma, phi_p, x, y, np.log(period)], np.zeros(n_offsets)])
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
@@ -464,6 +480,7 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[6:] = 0.2
+        scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
@@ -507,6 +524,7 @@ class AstrometricBinary:
         K1, gamma, omega = rv_guess
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([self.p0, [K1, gamma, omega], np.zeros(n_offsets)])
+        p0[5] = np.log(p0[5])   #theta samples lnP in place of the period
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
@@ -541,6 +559,7 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[15:] = 0.2
+        scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
@@ -576,7 +595,7 @@ class AstrometricBinary:
         y = np.sqrt(ecc)*np.sin(omega)
 
         n_offsets = len(self.offset_instruments) - 1
-        p0 = np.concatenate([[K1, K2, gamma, phi_p, x, y, period], np.zeros(n_offsets)])
+        p0 = np.concatenate([[K1, K2, gamma, phi_p, x, y, np.log(period)], np.zeros(n_offsets)])
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
@@ -601,6 +620,7 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[7:] = 0.2
+        scale[6] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
@@ -639,6 +659,7 @@ class AstrometricBinary:
         K1, K2, gamma, omega = rv_guess
         n_offsets = len(self.offset_instruments) - 1
         p0 = np.concatenate([self.p0, [K1, K2, gamma, omega], np.zeros(n_offsets)])
+        p0[5] = np.log(p0[5])   #theta samples lnP in place of the period
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
@@ -669,6 +690,7 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[16:] = 0.2
+        scale[5] = pos_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
         pos = p0 + scale*np.random.randn(nwalkers, ndim)
@@ -957,6 +979,7 @@ class AstrometricBinary:
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
 
         ast_samples = pd.DataFrame(samples, columns=mcmc_cols)
+        ast_samples['period'] = np.exp(ast_samples.lnP.values)   #period in days
 
         #Periastron time in days relative to the reference epoch
         ast_samples['Tp'] = ( ast_samples.phi_p.values *
@@ -1002,6 +1025,7 @@ class AstrometricBinary:
 
         jitter_cols = ['ln_jitter1'] if self._fit_jitter.get(which, False) else []
         rv_samples = pd.DataFrame(samples, columns=mcmc_cols_sb1+self._rv_offset_cols()+jitter_cols)
+        rv_samples['period'] = np.exp(rv_samples.lnP.values)   #period in days
         for col in jitter_cols:
             rv_samples[col[3:]] = np.exp(rv_samples[col].values)   #jitter in km/s
 
@@ -1095,6 +1119,7 @@ class AstrometricBinary:
 
         jitter_cols = ['ln_jitter1'] if self._fit_jitter.get(which, False) else []
         ast_sb1_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb1+self._rv_offset_cols()+jitter_cols)
+        ast_sb1_samples['period'] = np.exp(ast_sb1_samples.lnP.values)   #period in days
         for col in jitter_cols:
             ast_sb1_samples[col[3:]] = np.exp(ast_sb1_samples[col].values)   #jitter in km/s
 
@@ -1145,6 +1170,7 @@ class AstrometricBinary:
 
         jitter_cols = ['ln_jitter1', 'ln_jitter2'] if self._fit_jitter.get(which, False) else []
         sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_sb2+self._rv_offset_cols()+jitter_cols)
+        sb2_samples['period'] = np.exp(sb2_samples.lnP.values)   #period in days
         for col in jitter_cols:
             sb2_samples[col[3:]] = np.exp(sb2_samples[col].values)   #jitter in km/s
 
@@ -1203,6 +1229,7 @@ class AstrometricBinary:
 
         jitter_cols = ['ln_jitter1', 'ln_jitter2'] if self._fit_jitter.get(which, False) else []
         ast_sb2_samples = pd.DataFrame(samples, columns=mcmc_cols_ast_sb2+self._rv_offset_cols()+jitter_cols)
+        ast_sb2_samples['period'] = np.exp(ast_sb2_samples.lnP.values)   #period in days
         for col in jitter_cols:
             ast_sb2_samples[col[3:]] = np.exp(ast_sb2_samples[col].values)   #jitter in km/s
 
@@ -1251,7 +1278,7 @@ class AstrometricBinary:
             ast_samples, lnprob = self.get_mcmc_chain(which=which)
             return ast_samples.median()
 
-        sol = pd.Series(self.p0, index=mcmc_cols)
+        sol = pd.Series(self.p0, index=ti_cols)
         sol['Tp'] = sol.phi_p*sol.period/(2*np.pi)
         a0, Omega, w, incl = gaiamock.get_Campbell_elements(
                 A=sol.A, B=sol.B, F=sol.F, G=sol.G)
@@ -1301,7 +1328,7 @@ class AstrometricBinary:
         resid_norm = gaiamock.get_astrometric_residuals_12par(
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err,
-                theta_array=sol[mcmc_cols].values, c_funcs=c_funcs,
+                theta_array=sol[ti_cols].values, c_funcs=c_funcs,
                 reject_outlier=reject_outlier)
 
         #Gaiamock returns residuals as model - data, I use the data-model convention

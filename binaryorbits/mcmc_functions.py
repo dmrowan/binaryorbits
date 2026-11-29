@@ -9,14 +9,14 @@ desc="""
 Functions for fitting Gaia epoch astrometry and RVs with EMCEE
 
 The astrometric model is the 12-parameter Thiele-Innes solution used by
-gaiamock, theta = (ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p,
+gaiamock, theta = (ra_off, dec_off, plx, pmra, pmdec, lnP, ecc, phi_p,
 A, B, F, G). The epoch astrometry is predicted by
 get_residual_array_12par_solution, a numba port of the function of the same
 name in gaiamock's compiled C library (tests/test_residual_port.py checks
 that the two agree to rounding).
 
 The RV model is the standard Keplerian, theta = (K1, gamma, phi_p, x, y,
-period, *rv_offsets), with x = sqrt(ecc)*cos(omega) and y = sqrt(ecc)*sin(omega).
+lnP, *rv_offsets), with x = sqrt(ecc)*cos(omega) and y = sqrt(ecc)*sin(omega).
 gamma is the systemic velocity of the reference instrument (offset_group 0)
 and rv_offsets are the offsets of each other offset_group relative to it, so
 theta is unchanged when there is only one instrument. The
@@ -25,14 +25,14 @@ phi_p is named to match gaiamock's own phi_p kwarg (get_astrometric_chi2),
 not the more common RV convention of phi0 -- it's the same phase quantity
 
 The joint ast+RV model reuses the 12-parameter ast theta plus (K1, gamma,
-omega, *rv_offsets): period, ecc, and phi_p are shared with the astrometric solution
+omega, *rv_offsets): lnP, ecc, and phi_p are shared with the astrometric solution
 rather than fit twice. omega is its own free parameter
 because astrometry alone can't tell omega from omega+pi (Omega and omega
 both shift by pi and produce the same A, B, F, G) -- RV breaks that
 degeneracy, so the prior only ties omega to the TI-implied value mod pi
 
 The double-lined (SB2) models add K2 right after K1: theta = (K1, K2,
-gamma, phi_p, x, y, period, *rv_offsets) for RVs alone, and the 12-parameter
+gamma, phi_p, x, y, lnP, *rv_offsets) for RVs alone, and the 12-parameter
 ast theta + (K1, K2, gamma, omega, *rv_offsets) for the joint fit. Star 2
 shares the orbit, gamma, and instrument offsets and moves with -K2
 
@@ -43,6 +43,12 @@ normalization term kept. Its prior is p(s) ~ 1/sqrt(s^2 + sigma0^2),
 uniform below sigma0 (the median RV error) and log-uniform above it, capped
 at jitter_max. In ln(s) that is p ~ s/sqrt(s^2 + sigma0^2) after the
 Jacobian, so no lower bound is needed
+
+Every model samples lnP = ln(period/day) with a flat prior between
+ln(period_min) and ln(period_max), i.e. a log-uniform prior on the period.
+period_min and period_max are still given in days. The likelihoods
+exponentiate lnP before calling the model functions (rv_model and
+get_residual_array_12par_solution), which take the period in days
 """
 
 #gaiamock's C code defines PI as this truncated value (#define PI
@@ -66,8 +72,12 @@ def lnlike_ast(theta, ast_data, reject_outlier=False):
 
     t_ast_yr, psi, plx_factor, ast_obs, ast_err = ast_data
 
+    #theta[5] is lnP; the port of gaiamock's C takes the period in days
+    theta_ti = theta[:12].copy()
+    theta_ti[5] = np.exp(theta[5])
+
     resids = get_residual_array_12par_solution(t_ast_yr, psi, plx_factor,
-                                               ast_obs, ast_err, theta)
+                                               ast_obs, ast_err, theta_ti)
 
     #drop-one objective, matching gaiamock's reject_outlier convention
     if reject_outlier:
@@ -81,13 +91,13 @@ def lnprior_ast(theta, period_min=10, period_max=1e4,
 
     #short-circuit scalar checks; nans fail the comparisons and return -inf
     plx = theta[2]
-    period = theta[5]
+    lnP = theta[5]
     ecc = theta[6]
     phi_p = theta[7]
 
     if not (plx > 0):
         return -np.inf
-    if not (period_min <= period <= period_max):
+    if not (np.log(period_min) <= lnP <= np.log(period_max)):
         return -np.inf
     if not (0 <= ecc < 1):
         return -np.inf
@@ -239,10 +249,10 @@ def rv_model(t, K1, gamma, phi_p, x, y, period):
 @numba.jit(nopython=True, cache=True)
 def lnlike_sb1(theta, t, rv, rv_err, offset_group, fit_jitter=False):
 
-    K1, gamma, phi_p, x, y, period = theta[:6]
+    K1, gamma, phi_p, x, y, lnP = theta[:6]
     rv_offsets = theta[6:-1] if fit_jitter else theta[6:]
 
-    model = rv_model(t, K1, gamma, phi_p, x, y, period)
+    model = rv_model(t, K1, gamma, phi_p, x, y, np.exp(lnP))
     if np.any(np.isnan(model)):
         return -np.inf
 
@@ -268,13 +278,13 @@ def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     phi_p = theta[2]
     x = theta[3]
     y = theta[4]
-    period = theta[5]
+    lnP = theta[5]
 
     if not (K1 > 0):
         return -np.inf
     if not (0 <= x**2+y**2 < ecc_max):
         return -np.inf
-    if not (period_min <= period <= period_max):
+    if not (np.log(period_min) <= lnP <= np.log(period_max)):
         return -np.inf
     if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
@@ -355,14 +365,14 @@ def lnlike_ast_sb1(theta, ast_data, rv_data, reject_outlier=False,
     if not np.isfinite(like_ast):
         return -np.inf
 
-    period, ecc, phi_p = theta[5], theta[6], theta[7]
+    lnP, ecc, phi_p = theta[5], theta[6], theta[7]
     K1, gamma, omega = theta[12], theta[13], theta[14]
 
     x = np.sqrt(ecc)*np.cos(omega)
     y = np.sqrt(ecc)*np.sin(omega)
 
     t_rv, rv, rv_err, offset_group = rv_data
-    theta_rv = np.concatenate((np.array([K1, gamma, phi_p, x, y, period]),
+    theta_rv = np.concatenate((np.array([K1, gamma, phi_p, x, y, lnP]),
                                theta[15:]))
     like_rv = lnlike_sb1(theta_rv, t_rv, rv, rv_err, offset_group,
                          fit_jitter=fit_jitter)
@@ -448,7 +458,7 @@ def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2,
                fit_jitter=False):
 
     '''
-    Double-lined RV likelihood, theta = (K1, K2, gamma, phi_p, x, y, period,
+    Double-lined RV likelihood, theta = (K1, K2, gamma, phi_p, x, y, lnP,
     *rv_offsets). Both stars share the orbit shape, gamma, and the per-
     instrument offsets; star 2 moves with -K2. The Keplerian shape is solved
     once and scaled by K1 and -K2, so this costs about the same as lnlike_sb1
@@ -460,11 +470,11 @@ def lnlike_sb2(theta, t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2,
     With fit_jitter, theta ends with ln(jitter) for star 1, then star 2
     '''
 
-    K1, K2, gamma, phi_p, x, y, period = theta[:7]
+    K1, K2, gamma, phi_p, x, y, lnP = theta[:7]
     rv_offsets = theta[7:-2] if fit_jitter else theta[7:]
 
     #unit-amplitude, zero-gamma Keplerian curve shared by both stars
-    shape = rv_model(t, 1.0, 0.0, phi_p, x, y, period)
+    shape = rv_model(t, 1.0, 0.0, phi_p, x, y, np.exp(lnP))
     if np.any(np.isnan(shape)):
         return -np.inf
 
@@ -499,7 +509,7 @@ def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     phi_p = theta[3]
     x = theta[4]
     y = theta[5]
-    period = theta[6]
+    lnP = theta[6]
 
     if not (K1 > 0):
         return -np.inf
@@ -507,7 +517,7 @@ def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
         return -np.inf
     if not (0 <= x**2+y**2 < ecc_max):
         return -np.inf
-    if not (period_min <= period <= period_max):
+    if not (np.log(period_min) <= lnP <= np.log(period_max)):
         return -np.inf
     if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
@@ -554,20 +564,20 @@ def lnlike_ast_sb2(theta, ast_data, sb2_data, reject_outlier=False,
 
     '''
     theta = 12-parameter ast theta + (K1, K2, gamma, omega, *rv_offsets),
-    with period, ecc, and phi_p shared, as in lnlike_ast_sb1
+    with lnP, ecc, and phi_p shared, as in lnlike_ast_sb1
     '''
 
     like_ast = lnlike_ast(theta[:12], ast_data, reject_outlier=reject_outlier)
     if not np.isfinite(like_ast):
         return -np.inf
 
-    period, ecc, phi_p = theta[5], theta[6], theta[7]
+    lnP, ecc, phi_p = theta[5], theta[6], theta[7]
     K1, K2, gamma, omega = theta[12], theta[13], theta[14], theta[15]
 
     x = np.sqrt(ecc)*np.cos(omega)
     y = np.sqrt(ecc)*np.sin(omega)
 
-    theta_sb2 = np.concatenate((np.array([K1, K2, gamma, phi_p, x, y, period]),
+    theta_sb2 = np.concatenate((np.array([K1, K2, gamma, phi_p, x, y, lnP]),
                                 theta[16:]))
     t, rv1, rv1_err, rv2, rv2_err, offset_group, mask1, mask2 = sb2_data
     like_rv = lnlike_sb2(theta_sb2, t, rv1, rv1_err, rv2, rv2_err, offset_group,
