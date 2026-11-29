@@ -5,6 +5,7 @@ from astropy.time import Time
 from astropy import units as u
 import corner
 import emcee
+import inspect
 import matplotlib.pyplot as plt
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib import rc
@@ -295,7 +296,7 @@ class AstrometricBinary:
         mask2 = np.isfinite(rv2) & np.isfinite(rv2_err)
 
         return (self.df_rv.JD.values.astype(float), rv1, rv1_err, rv2, rv2_err,
-                self.df_rv.offset_group.values, mask1, mask2)
+                self.df_rv.offset_group.values.astype(np.int64), mask1, mask2)
 
     def plot_raw_ast(self):
 
@@ -377,13 +378,24 @@ class AstrometricBinary:
         if not hasattr(self, 'p0'):
             self.get_initial_solution()
 
-        lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
-        lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
+        lnprob_kwargs.setdefault('period_min', float(self._period_bounds[0]))
+        lnprob_kwargs.setdefault('period_max', float(self._period_bounds[1]))
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
 
         ast_data = mcmc_functions.package_ast_data(
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err)
+
+        #emcee gets every argument positionally: calling a numba function
+        #with keywords from Python costs ~30 us per call. Binding to the
+        #signature fills in defaults and rejects misspelled keys, and the
+        #redraw below uses the same prior arguments as the sampler
+        bound = inspect.signature(mcmc_functions.lnprob_ast.py_func).bind(
+                self.p0, ast_data, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+        prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
+                mcmc_functions.lnprior_ast.py_func).parameters)[1:])
 
         ndim = len(self.p0)
         scale = pos_scatter*np.maximum(np.abs(self.p0), 1e-2)
@@ -391,16 +403,12 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast(
-                    pos[i],
-                    period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'])):
+            while np.isinf(mcmc_functions.lnprior_ast(pos[i], *prior_args)):
                 pos[i] = self.p0 + scale*np.random.randn(ndim)
 
         self.ast_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast,
-                args=(ast_data, c_funcs),
-                kwargs=lnprob_kwargs)
+                args=lnprob_args)
 
         self.ast_sampler.run_mcmc(pos, niters, progress=True)
 
@@ -430,12 +438,25 @@ class AstrometricBinary:
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
-            lnprob_kwargs['jitter_sigma0'] = np.median(self.df_rv.RV1_err.values)
+            lnprob_kwargs['jitter_sigma0'] = float(np.median(self.df_rv.RV1_err.values))
             p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
 
-        lnprob_kwargs.setdefault('period_min', 10)
+        lnprob_kwargs.setdefault('period_min', 10.0)
         lnprob_kwargs.setdefault('period_max', 1e4)
         lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
+
+        rv_data = (self.df_rv.JD.values.astype(float),
+                   self.df_rv.RV1.values.astype(float),
+                   self.df_rv.RV1_err.values.astype(float),
+                   self.df_rv.offset_group.values.astype(np.int64))
+
+        #positional arguments for emcee and the redraw, as in run_ast_mcmc
+        bound = inspect.signature(mcmc_functions.lnprob_sb1.py_func).bind(
+                p0, *rv_data, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+        prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
+                mcmc_functions.lnprior_sb1.py_func).parameters)[1:])
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
@@ -448,21 +469,12 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_sb1(
-                    pos[i],
-                    period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'],
-                    fit_jitter=fit_jitter,
-                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
+            while np.isinf(mcmc_functions.lnprior_sb1(pos[i], *prior_args)):
                 pos[i] = p0 + scale*np.random.randn(ndim)
-
-        rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
-                   self.df_rv.RV1_err.values, self.df_rv.offset_group.values)
 
         self.sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb1,
-                args=rv_data,
-                kwargs=lnprob_kwargs)
+                args=lnprob_args)
 
         self._fit_jitter['sb1_sampler'] = fit_jitter
         self.sb1_sampler.run_mcmc(pos, niters, progress=True)
@@ -497,11 +509,11 @@ class AstrometricBinary:
 
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
-            lnprob_kwargs['jitter_sigma0'] = np.median(self.df_rv.RV1_err.values)
+            lnprob_kwargs['jitter_sigma0'] = float(np.median(self.df_rv.RV1_err.values))
             p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
 
-        lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
-        lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
+        lnprob_kwargs.setdefault('period_min', float(self._period_bounds[0]))
+        lnprob_kwargs.setdefault('period_max', float(self._period_bounds[1]))
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
         lnprob_kwargs.setdefault('omega_tol', 0.2)
         lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
@@ -510,8 +522,18 @@ class AstrometricBinary:
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err)
 
-        rv_data = (self.df_rv.JD.values, self.df_rv.RV1.values,
-                   self.df_rv.RV1_err.values, self.df_rv.offset_group.values)
+        rv_data = (self.df_rv.JD.values.astype(float),
+                   self.df_rv.RV1.values.astype(float),
+                   self.df_rv.RV1_err.values.astype(float),
+                   self.df_rv.offset_group.values.astype(np.int64))
+
+        #positional arguments for emcee and the redraw, as in run_ast_mcmc
+        bound = inspect.signature(mcmc_functions.lnprob_ast_sb1.py_func).bind(
+                p0, ast_data, rv_data, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+        prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
+                mcmc_functions.lnprior_ast_sb1.py_func).parameters)[1:])
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
@@ -524,19 +546,12 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast_sb1(
-                    pos[i],
-                    period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'],
-                    omega_tol=lnprob_kwargs['omega_tol'],
-                    fit_jitter=fit_jitter,
-                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
+            while np.isinf(mcmc_functions.lnprior_ast_sb1(pos[i], *prior_args)):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.ast_sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb1,
-                args=(ast_data, rv_data, c_funcs),
-                kwargs=lnprob_kwargs)
+                args=lnprob_args)
 
         self._fit_jitter['ast_sb1_sampler'] = fit_jitter
         self.ast_sb1_sampler.run_mcmc(pos, niters, progress=True)
@@ -565,13 +580,21 @@ class AstrometricBinary:
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
             _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
-            lnprob_kwargs['jitter_sigma0'] = [np.median(rv1_err[mask1]),
-                                              np.median(rv2_err[mask2])]
+            lnprob_kwargs['jitter_sigma0'] = (float(np.median(rv1_err[mask1])),
+                                              float(np.median(rv2_err[mask2])))
             p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
 
-        lnprob_kwargs.setdefault('period_min', 10)
+        lnprob_kwargs.setdefault('period_min', 10.0)
         lnprob_kwargs.setdefault('period_max', 1e4)
         lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
+
+        #positional arguments for emcee and the redraw, as in run_ast_mcmc
+        bound = inspect.signature(mcmc_functions.lnprob_sb2.py_func).bind(
+                p0, *sb2_data, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+        prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
+                mcmc_functions.lnprior_sb2.py_func).parameters)[1:])
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
@@ -583,18 +606,12 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_sb2(
-                    pos[i],
-                    period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'],
-                    fit_jitter=fit_jitter,
-                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
+            while np.isinf(mcmc_functions.lnprior_sb2(pos[i], *prior_args)):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb2,
-                args=sb2_data,
-                kwargs=lnprob_kwargs)
+                args=lnprob_args)
 
         self._fit_jitter['sb2_sampler'] = fit_jitter
         self.sb2_sampler.run_mcmc(pos, niters, progress=True)
@@ -625,12 +642,12 @@ class AstrometricBinary:
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
             _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
-            lnprob_kwargs['jitter_sigma0'] = [np.median(rv1_err[mask1]),
-                                              np.median(rv2_err[mask2])]
+            lnprob_kwargs['jitter_sigma0'] = (float(np.median(rv1_err[mask1])),
+                                              float(np.median(rv2_err[mask2])))
             p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
 
-        lnprob_kwargs.setdefault('period_min', self._period_bounds[0])
-        lnprob_kwargs.setdefault('period_max', self._period_bounds[1])
+        lnprob_kwargs.setdefault('period_min', float(self._period_bounds[0]))
+        lnprob_kwargs.setdefault('period_max', float(self._period_bounds[1]))
         lnprob_kwargs.setdefault('reject_outlier', self._reject_outlier)
         lnprob_kwargs.setdefault('omega_tol', 0.2)
         lnprob_kwargs.setdefault('rv_offset_sigma', 1.5)
@@ -638,6 +655,14 @@ class AstrometricBinary:
         ast_data = mcmc_functions.package_ast_data(
                 self.t_ast_yr, self.psi, self.plx_factor,
                 self.ast_obs, self.ast_err)
+
+        #positional arguments for emcee and the redraw, as in run_ast_mcmc
+        bound = inspect.signature(mcmc_functions.lnprob_ast_sb2.py_func).bind(
+                p0, ast_data, sb2_data, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+        prior_args = tuple(bound.arguments[k] for k in list(inspect.signature(
+                mcmc_functions.lnprior_ast_sb2.py_func).parameters)[1:])
 
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
@@ -649,19 +674,12 @@ class AstrometricBinary:
 
         #Redraw any walkers that scattered outside the prior
         for i in range(nwalkers):
-            while np.isinf(mcmc_functions.lnprior_ast_sb2(
-                    pos[i],
-                    period_min=lnprob_kwargs['period_min'],
-                    period_max=lnprob_kwargs['period_max'],
-                    omega_tol=lnprob_kwargs['omega_tol'],
-                    fit_jitter=fit_jitter,
-                    jitter_sigma0=lnprob_kwargs.get('jitter_sigma0'))):
+            while np.isinf(mcmc_functions.lnprior_ast_sb2(pos[i], *prior_args)):
                 pos[i] = p0 + scale*np.random.randn(ndim)
 
         self.ast_sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb2,
-                args=(ast_data, sb2_data, c_funcs),
-                kwargs=lnprob_kwargs)
+                args=lnprob_args)
 
         self._fit_jitter['ast_sb2_sampler'] = fit_jitter
         self.ast_sb2_sampler.run_mcmc(pos, niters, progress=True)
