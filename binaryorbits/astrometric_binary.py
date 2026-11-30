@@ -45,6 +45,10 @@ mcmc_cols_sb2 = ['K1', 'K2', 'gamma', 'phi_p', 'x', 'y', 'lnP']
 
 mcmc_cols_ast_sb2 = mcmc_cols + ['K1', 'K2', 'gamma', 'omega']
 
+#Index of phi_p in theta for each sampler; the chains are wrapped on it
+phi_p_index = {'ast_sampler': 7, 'sb1_sampler': 2, 'ast_sb1_sampler': 7,
+               'sb2_sampler': 3, 'ast_sb2_sampler': 7}
+
 #M sin^3(i) in Msun from P in days and K in km/s: 1 day * (1 km/s)^3 / (2*pi*G),
 #the same constant as the spectroscopic mass function
 MSINI_CONST = 1.0361e-7
@@ -380,7 +384,7 @@ class AstrometricBinary:
 
     @staticmethod
     def _init_walkers(p0, scale, nwalkers, lnprior, prior_args, lnprob, lnprob_args,
-                      max_tries=1000):
+                      max_tries=1000, rng=np.random):
 
         '''
         Start nwalkers in a Gaussian ball of width scale around p0, redrawing
@@ -389,6 +393,9 @@ class AstrometricBinary:
         Raises ValueError if p0 itself has a non-finite prior or likelihood,
         since no amount of redrawing around it is guaranteed to help, and
         RuntimeError if a walker is still bad after max_tries redraws
+
+        rng is the generator for the draws: np.random (the global state, the
+        default) or a seeded np.random.Generator
         '''
 
         lp0 = lnprior(p0, *prior_args)
@@ -396,8 +403,8 @@ class AstrometricBinary:
             raise ValueError(
                 f"The starting point p0 is outside the prior (lnprior = {lp0}). "
                 "Common causes: an eccentricity at or above ecc_max, a period "
-                "outside [period_min, period_max], phi_p outside [0, 2pi], "
-                "a non-positive K or parallax, or, for the joint fits, an "
+                "outside [period_min, period_max], a non-positive K or "
+                "parallax, or, for the joint fits, an "
                 "omega guess more than omega_tol from the astrometric omega "
                 f"mod pi. p0 = {p0}")
         if not np.isfinite(lnprob(p0, *lnprob_args)):
@@ -406,12 +413,12 @@ class AstrometricBinary:
                 f"is not finite. p0 = {p0}")
 
         ndim = len(p0)
-        pos = p0 + scale*np.random.randn(nwalkers, ndim)
+        pos = p0 + scale*rng.standard_normal((nwalkers, ndim))
         for i in range(nwalkers):
             for _ in range(max_tries):
                 if np.isfinite(lnprob(pos[i], *lnprob_args)):
                     break
-                pos[i] = p0 + scale*np.random.randn(ndim)
+                pos[i] = p0 + scale*rng.standard_normal(ndim)
             else:
                 raise RuntimeError(
                     f"Walker {i} still has a non-finite posterior after "
@@ -421,7 +428,7 @@ class AstrometricBinary:
 
         return pos
 
-    def run_ast_mcmc(self, niters=5000, nwalkers=48, pos_scatter=1e-3,
+    def run_ast_mcmc(self, niters=5000, nwalkers=48, pos_scatter=1e-3, lnP_scatter=None, progress=True, seed=None,
                      **lnprob_kwargs):
 
         '''
@@ -458,18 +465,23 @@ class AstrometricBinary:
         ndim = len(p0)
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #a pos_scatter spread in lnP is a fractional pos_scatter spread in P
-        scale[5] = pos_scatter
+        scale[5] = pos_scatter if lnP_scatter is None else lnP_scatter
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
         pos = self._init_walkers(p0, scale, nwalkers,
                 mcmc_functions.lnprior_ast, prior_args,
-                mcmc_functions.lnprob_ast, lnprob_args)
+                mcmc_functions.lnprob_ast, lnprob_args, rng=rng)
 
         self.ast_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast,
                 args=lnprob_args)
 
-        self.ast_sampler.run_mcmc(pos, niters, progress=True)
+        if seed is not None:
+            self.ast_sampler.random_state = np.random.RandomState(seed).get_state()
+        self.ast_sampler.run_mcmc(pos, niters, progress=progress)
 
-    def run_sb1_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
+    def run_sb1_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False, lnP_scatter=None, progress=True, seed=None,
                     **lnprob_kwargs):
 
         '''
@@ -520,21 +532,26 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[6:] = 0.2
-        scale[5] = pos_scatter   #lnP, a fractional spread in P
+        scale[5] = pos_scatter if lnP_scatter is None else lnP_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
         pos = self._init_walkers(p0, scale, nwalkers,
                 mcmc_functions.lnprior_sb1, prior_args,
-                mcmc_functions.lnprob_sb1, lnprob_args)
+                mcmc_functions.lnprob_sb1, lnprob_args, rng=rng)
 
         self.sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb1,
                 args=lnprob_args)
 
         self._fit_jitter['sb1_sampler'] = fit_jitter
-        self.sb1_sampler.run_mcmc(pos, niters, progress=True)
+        if seed is not None:
+            self.sb1_sampler.random_state = np.random.RandomState(seed).get_state()
+        self.sb1_sampler.run_mcmc(pos, niters, progress=progress)
 
-    def run_ast_sb1_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
+    def run_ast_sb1_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False, lnP_scatter=None, progress=True, seed=None,
                         **lnprob_kwargs):
 
         '''
@@ -596,21 +613,26 @@ class AstrometricBinary:
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         #instead of a fraction of p0
         scale[15:] = 0.2
-        scale[5] = pos_scatter   #lnP, a fractional spread in P
+        scale[5] = pos_scatter if lnP_scatter is None else lnP_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-1] = 0.3
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
         pos = self._init_walkers(p0, scale, nwalkers,
                 mcmc_functions.lnprior_ast_sb1, prior_args,
-                mcmc_functions.lnprob_ast_sb1, lnprob_args)
+                mcmc_functions.lnprob_ast_sb1, lnprob_args, rng=rng)
 
         self.ast_sb1_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb1,
                 args=lnprob_args)
 
         self._fit_jitter['ast_sb1_sampler'] = fit_jitter
-        self.ast_sb1_sampler.run_mcmc(pos, niters, progress=True)
+        if seed is not None:
+            self.ast_sb1_sampler.random_state = np.random.RandomState(seed).get_state()
+        self.ast_sb1_sampler.run_mcmc(pos, niters, progress=progress)
 
-    def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
+    def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False, lnP_scatter=None, progress=True, seed=None,
                      **lnprob_kwargs):
 
         '''
@@ -654,21 +676,26 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[7:] = 0.2
-        scale[6] = pos_scatter   #lnP, a fractional spread in P
+        scale[6] = pos_scatter if lnP_scatter is None else lnP_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
         pos = self._init_walkers(p0, scale, nwalkers,
                 mcmc_functions.lnprior_sb2, prior_args,
-                mcmc_functions.lnprob_sb2, lnprob_args)
+                mcmc_functions.lnprob_sb2, lnprob_args, rng=rng)
 
         self.sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_sb2,
                 args=lnprob_args)
 
         self._fit_jitter['sb2_sampler'] = fit_jitter
-        self.sb2_sampler.run_mcmc(pos, niters, progress=True)
+        if seed is not None:
+            self.sb2_sampler.random_state = np.random.RandomState(seed).get_state()
+        self.sb2_sampler.run_mcmc(pos, niters, progress=progress)
 
-    def run_ast_sb2_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
+    def run_ast_sb2_mcmc(self, rv_guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False, lnP_scatter=None, progress=True, seed=None,
                          **lnprob_kwargs):
 
         '''
@@ -721,19 +748,24 @@ class AstrometricBinary:
         scale = pos_scatter*np.maximum(np.abs(p0), 1e-2)
         #Offsets start at zero, so give their walkers a fixed 0.2 km/s spread
         scale[16:] = 0.2
-        scale[5] = pos_scatter   #lnP, a fractional spread in P
+        scale[5] = pos_scatter if lnP_scatter is None else lnP_scatter   #lnP, a fractional spread in P
         if fit_jitter:
             scale[-2:] = 0.3
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
         pos = self._init_walkers(p0, scale, nwalkers,
                 mcmc_functions.lnprior_ast_sb2, prior_args,
-                mcmc_functions.lnprob_ast_sb2, lnprob_args)
+                mcmc_functions.lnprob_ast_sb2, lnprob_args, rng=rng)
 
         self.ast_sb2_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast_sb2,
                 args=lnprob_args)
 
         self._fit_jitter['ast_sb2_sampler'] = fit_jitter
-        self.ast_sb2_sampler.run_mcmc(pos, niters, progress=True)
+        if seed is not None:
+            self.ast_sb2_sampler.random_state = np.random.RandomState(seed).get_state()
+        self.ast_sb2_sampler.run_mcmc(pos, niters, progress=progress)
 
     def get_burnin(self, which='ast_sampler'):
         return self._burnin.get(which, 0)
@@ -821,6 +853,13 @@ class AstrometricBinary:
         lnprob_inds = np.where(lnprob_flat > lnprob_cutoff)[0]
         samples = samples_flat[lnprob_inds]
         lnprob = lnprob_flat[lnprob_inds]
+
+        #phi_p is sampled without bounds (the models are periodic in it), so
+        #fold it into one 2pi window centred on the best sample. A plain
+        #% 2pi would split a posterior that straddles 0/2pi
+        i = phi_p_index[which]
+        phi_best = samples[np.argmax(lnprob), i]
+        samples[:, i] = phi_best + (samples[:, i] - phi_best + np.pi) % (2*np.pi) - np.pi
 
         return samples, lnprob
 
@@ -930,6 +969,15 @@ class AstrometricBinary:
             raise ValueError(f'only {len(walkers_keep)} walkers pass the lnprob cutoff; '
                              'need at least 2')
         samples = samples[:, walkers_keep, :]
+
+        #Wrap phi_p around the best sample, as in _get_flat_mcmc_samples, so a
+        #phi_p that drifts across cycles (e.g. near-circular orbits) isn't
+        #reported as unconverged
+        i = phi_p_index[which]
+        step, walker = np.unravel_index(np.argmax(lnprob[:, walkers_keep]),
+                                        lnprob[:, walkers_keep].shape)
+        phi_best = samples[step, walker, i]
+        samples[:, :, i] = phi_best + (samples[:, :, i] - phi_best + np.pi) % (2*np.pi) - np.pi
 
         #Parameter names: every chain getter puts the sampled columns first,
         #in theta order, so this matches the jitter/offset setup of the run

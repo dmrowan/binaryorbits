@@ -93,15 +93,12 @@ def lnprior_ast(theta, period_min=10, period_max=1e4,
     plx = theta[2]
     lnP = theta[5]
     ecc = theta[6]
-    phi_p = theta[7]
 
     if not (plx > 0):
         return -np.inf
     if not (np.log(period_min) <= lnP <= np.log(period_max)):
         return -np.inf
     if not (0 <= ecc < 1):
-        return -np.inf
-    if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
 
     if parallax_mu is not None:
@@ -275,7 +272,6 @@ def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     #jitter branch even when fit_jitter is off; with fit_jitter on and no
     #jitter_sigma0 given, the prior is nan and emcee stops with an error
     K1 = theta[0]
-    phi_p = theta[2]
     x = theta[3]
     y = theta[4]
     lnP = theta[5]
@@ -285,8 +281,6 @@ def lnprior_sb1(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     if not (0 <= x**2+y**2 < ecc_max):
         return -np.inf
     if not (np.log(period_min) <= lnP <= np.log(period_max)):
-        return -np.inf
-    if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
 
     #Offsets get a Gaussian prior of width rv_offset_sigma (km/s) centered
@@ -506,7 +500,6 @@ def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
 
     K1 = theta[0]
     K2 = theta[1]
-    phi_p = theta[3]
     x = theta[4]
     y = theta[5]
     lnP = theta[6]
@@ -518,8 +511,6 @@ def lnprior_sb2(theta, period_min=10, period_max=1e4, ecc_max=0.9,
     if not (0 <= x**2+y**2 < ecc_max):
         return -np.inf
     if not (np.log(period_min) <= lnP <= np.log(period_max)):
-        return -np.inf
-    if not (0 <= phi_p <= 2*np.pi):
         return -np.inf
 
     rv_offsets = theta[7:-2] if fit_jitter else theta[7:]
