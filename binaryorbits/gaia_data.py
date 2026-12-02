@@ -1,8 +1,15 @@
 #!/usr/bin/env python
 
-from astropy.table import Table
+import io
+import os
+import re
+import time
+import zipfile
+
+from astropy.io.votable import parse
 import numpy as np
 import pandas as pd
+import requests
 
 from .utils import gaiamock
 
@@ -13,15 +20,100 @@ NS_PER_DAY = 86400e9
 # JD of the Gaia time origin, from the <TIMESYS timeorigin=...> header
 TIME_ORIGIN_JD = 2455197.5
 
+DATALINK_URL = 'https://gea.esac.esa.int/data-server/data'
+
+def download(source_id, save_dir=None, n_retries=8, timeout=300):
+
+    '''
+    Get the DR4 epoch astrometry and epoch RVS RVs of one source from the
+    Gaia archive DataLink service
+
+    With save_dir, the archive's VOTables are written there, named as the
+    archive names them (e.g. EPOCH_ASTROMETRY_Gaia_DR4_<source_id>.xml), and
+    a file already in save_dir is read instead of downloaded again
+
+    Returns (df_ast, df_rv) as given by load and load_rvs. df_rv is None for
+    a source with no RVS epochs
+    '''
+
+    if save_dir is not None:
+        os.makedirs(save_dir, exist_ok=True)
+
+    #path or in-memory file of each product; None where the source has no data
+    files = {}
+    for product in ['EPOCH_ASTROMETRY', 'EPOCH_PARAMETERS_RVS_SINGLE']:
+
+        filename = f"{product}_Gaia_DR4_{source_id}.xml"
+        if save_dir is not None and os.path.exists(os.path.join(save_dir, filename)):
+            files[product] = os.path.join(save_dir, filename)
+            continue
+
+        params = {'ID': str(source_id),
+                  'RELEASE': 'Gaia DR4',
+                  'RETRIEVAL_TYPE': product,
+                  'DATA_STRUCTURE': 'DATAMODEL_STANDARD',
+                  'FORMAT': 'votable',
+                  'VALID_DATA': 'false',
+                  'USE_ZIP_ALWAYS': 'true'}
+
+        #The archive resets connections and 500s when busy, so back off and retry
+        content = None
+        for attempt in range(n_retries):
+            try:
+                response = requests.post(DATALINK_URL, data=params, timeout=timeout)
+            except requests.RequestException as err:
+                print(f"{product}: {type(err).__name__} (attempt {attempt+1}/{n_retries})")
+            else:
+                if response.status_code == 200:
+                    content = response.content
+                    break
+                #A bad request comes back as a 500 HTML page with a 'Message:'
+                #line. Retrying won't fix those, so stop there
+                message = re.search(r'Message:\s*([^\n]+)', re.sub(r'<[^>]+>', '', response.text))
+                if message:
+                    raise RuntimeError(f"{product}: archive error: {message.group(1)}")
+                print(f"{product}: HTTP {response.status_code} (attempt {attempt+1}/{n_retries})")
+            time.sleep(min(5*2**attempt, 120))
+
+        if content is None:
+            raise RuntimeError(f"{product}: no response after {n_retries} attempts")
+
+        #One VOTable per product in the zip, or none if the source has no data
+        files[product] = None
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            for name in zf.namelist():
+                files[product] = io.BytesIO(zf.read(name))
+                if save_dir is not None:
+                    with open(os.path.join(save_dir, filename), 'wb') as f:
+                        f.write(zf.read(name))
+                    print(f"{product}: wrote {os.path.join(save_dir, filename)}")
+
+    if files['EPOCH_ASTROMETRY'] is None:
+        raise ValueError(f"No DR4 epoch astrometry for source_id {source_id}")
+
+    df_ast = load(files['EPOCH_ASTROMETRY'])
+    df_rv = None
+    if files['EPOCH_PARAMETERS_RVS_SINGLE'] is not None:
+        df_rv = load_rvs(files['EPOCH_PARAMETERS_RVS_SINGLE'])
+
+    return df_ast, df_rv
+
 def load(path, explode=True):
     """
-    Read a DR4 prerelease epoch astrometry VOTable into a DataFrame
+    Read a DR4 epoch astrometry VOTable (path or file object) into a DataFrame
 
     With explode=True there is one row per CCD observation (the arraysize='*'
     columns are unpacked); otherwise one row per transit, with array cells.
     """
 
-    df = Table.read(path, format='votable').to_pandas()
+    votable = parse(path).get_first_table()
+    df = votable.to_table().to_pandas()
+
+    #One source per file, so these are in the header rather than the table
+    for param in votable.params:
+        if param.name in ('source_id', 'ra0', 'dec0'):
+            df[param.name] = param.value
+
     if not explode:
         return df
 
@@ -52,19 +144,32 @@ def load(path, explode=True):
 
     return df
 
-def by_source(path, explode=True):
+def load_rvs(path):
 
     '''
-    Split a DR4 epoch astrometry VOTable into {source_id: DataFrame}
+    Read a DR4 epoch RVS VOTable (EPOCH_PARAMETERS_RVS_SINGLE; path or file
+    object) into the RV table AstrometricBinary.load_rv takes: JD, RV1,
+    RV1_err, and Instrument='RVS', followed by the archive's own columns
+
+    Only transits with rv_validity_flag set are kept. JD is barycentric TCB,
+    the same scale as the epoch astrometry: obs_time_rv already includes the
+    barycentric correction, so obs_time_bary_corr is not added again
     '''
 
-    df = load(path, explode=explode)
+    votable = parse(path).get_first_table()
+    df = votable.to_table().to_pandas()
+    df = df[df.rv_validity_flag].reset_index(drop=True)
 
-    source_dict = {}
-    for source_id, df_source in df.groupby('source_id'):
-        source_dict[source_id] = df_source.reset_index(drop=True)
+    df.insert(0, 'JD', TIME_ORIGIN_JD + df.obs_time_rv)
+    df.insert(1, 'RV1', df.radial_velocity.astype(np.float64))
+    df.insert(2, 'RV1_err', df.radial_velocity_error.astype(np.float64))
+    df.insert(3, 'Instrument', 'RVS')
 
-    return source_dict
+    for param in votable.params:
+        if param.name == 'source_id':
+            df['source_id'] = param.value
+
+    return df
 
 def to_gaiamock_arrays(df_ast, data_release='dr4', use_agis_flag=True, drop_sm=True):
 

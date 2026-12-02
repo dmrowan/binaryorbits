@@ -195,11 +195,21 @@ class AstrometricBinary:
         self.ra0 = ra0
         self.dec0 = dec0
 
-    def load_ast(self, path, source):
+    def load_ast(self, path):
 
-        srcs = gaia_data.by_source(path)
-        self.df_ast = srcs[source]
-        self.source = source
+        '''
+        Load DR4 epoch astrometry from a VOTable path, or from the DataFrame
+        gaia_data.load / gaia_data.download gives
+        '''
+
+        if isinstance(path, pd.core.frame.DataFrame):
+            self.df_ast = path.copy()
+        else:
+            self.df_ast = gaia_data.load(path)
+
+        self.source = self.df_ast.source_id.iloc[0]
+        self.ra0 = self.df_ast.ra0.iloc[0]
+        self.dec0 = self.df_ast.dec0.iloc[0]
 
         t_ast_yr, psi, plx_factor, ast_obs, ast_err, binned = gaia_data.to_gaiamock_arrays(self.df_ast)
 
@@ -216,6 +226,26 @@ class AstrometricBinary:
         self.ast_obs = ast_obs
         self.ast_err = ast_err
         self.binned = binned
+
+    def load_gaia(self, source_id, save_dir=None, rvs=True):
+
+        '''
+        Download the DR4 epoch astrometry of source_id and load it, along
+        with the epoch RVS RVs if the source has any and rvs=True
+
+        save_dir is passed to gaia_data.download: the VOTables are kept
+        there and read back on later calls instead of downloaded again
+
+        To fit RVS together with other RVs, concatenate
+        gaia_data.load_rvs(path) with the other table and call load_rv
+        '''
+
+        df_ast, df_rv = gaia_data.download(source_id, save_dir=save_dir)
+        self.load_ast(df_ast)
+
+        if rvs and df_rv is not None:
+            self.load_rv(df_rv)
+            print(f"RVS RVs            : {len(self.df_rv)}")
 
     def load_rv(self, path, subtract_ref=True, offset_groups=None):
 

@@ -18,5 +18,5 @@ setup(name = "binaryorbits",
       ],
     zip_safe=False,
     python_requires=">=3.7",
-    install_requires=["arviz", "astropy", "corner", "emcee", "gaiamock", "matplotlib", "numba", "numpy", "pandas"]
+    install_requires=["arviz", "astropy", "corner", "emcee", "gaiamock", "matplotlib", "numba", "numpy", "pandas", "requests"]
 )

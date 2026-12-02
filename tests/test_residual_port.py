@@ -16,7 +16,7 @@ from binaryorbits import gaia_data, mcmc_functions
 from binaryorbits.utils import c_funcs
 
 XML = os.path.join(os.path.dirname(__file__), '..', 'notebooks',
-                   'GAIA_DR4_PRERELEASE_EPOCH_ASTROMETRY_RAW.xml')
+                   'EPOCH_ASTROMETRY_Gaia_DR4_6905816175086865792.xml')
 
 #allowed disagreement, in units of the float64 spacing (ulp) of the terms
 #summed into each residual. A residual is a small difference of large terms
@@ -59,9 +59,9 @@ def datasets(rng):
 
     #real DR4 epoch astrometry from the notebooks
     if os.path.exists(XML):
-        for source_id, df in gaia_data.by_source(XML).items():
-            arrays = gaia_data.to_gaiamock_arrays(df)[:5]
-            yield f'DR4 {source_id}', arrays
+        df = gaia_data.load(XML)
+        arrays = gaia_data.to_gaiamock_arrays(df)[:5]
+        yield f'DR4 {df.source_id.iloc[0]}', arrays
 
     #synthetic: many epochs, including negative times
     n = 500

@@ -1,0 +1,233 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.ivoa.net/xml/VOTable/v1.3 http://www.ivoa.net/xml/VOTable/v1.3" xmlns:spec="http://www.ivoa.net/xml/SpectrumModel/v1.01">
+<RESOURCE type="results" utype="spec:Spectrum">
+<TIMESYS ID="time_frame" refposition="BARYCENTER" timeorigin="2455197.5" timescale="TCB"/>
+<TABLE>
+<PARAM arraysize="49" datatype="char" name="citation" ucd="meta.bib" value="https://www.cosmos.esa.int/web/gaia-users/credits">
+<DESCRIPTION>How to cite and acknowledge Gaia:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="8" datatype="char" name="release" ucd="meta.version" value="Gaia DR4">
+<DESCRIPTION>Gaia Data Release</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="49" datatype="char" name="help" ucd="meta.ref.url" value="https://www.cosmos.esa.int/web/gaia-users/archive">
+<DESCRIPTION>Tutorials, documentation, and help:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="54" datatype="char" name="issues" ucd="meta.ref.url" value="https://www.cosmos.esa.int/web/gaia-users/known-issues">
+<DESCRIPTION>Known issues in the data:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="47" datatype="char" name="data" ucd="meta.ref.url" value="https://www.cosmos.esa.int/web/gaia/data-access">
+<DESCRIPTION>Gaia data:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="56" datatype="char" name="terms" ucd="meta.ref.url" value="https://www.cosmos.esa.int/web/esdc/terms-and-conditions">
+<DESCRIPTION>Terms and conditions for use of Gaia data:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="35" datatype="char" name="home" ucd="meta.ref.url" value="https://www.cosmos.esa.int/web/gaia">
+<DESCRIPTION>Gaia mission home:</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="13" datatype="char" name="publisher" ucd="meta.id;meta.curation" value="ESA/Gaia/DPAC">
+<DESCRIPTION>Dataset publisher</DESCRIPTION>
+</PARAM>
+<PARAM arraysize="18" datatype="char" name="creator" ucd="meta.ref" value="Gaia Collaboration">
+<DESCRIPTION>Dataset creator</DESCRIPTION>
+</PARAM>
+<PARAM datatype="long" name="solution_id" ucd="meta.version" value="5950666653732683825">
+<DESCRIPTION>Solution Identifier</DESCRIPTION>
+</PARAM>
+<PARAM datatype="long" name="source_id" ucd="meta.id;meta.main" value="6905816175086865792">
+<DESCRIPTION>Unique source identifier (unique within a particular Data Release)</DESCRIPTION>
+</PARAM>
+<FIELD datatype="long" name="transit_id" ucd="meta.id.assoc">
+<DESCRIPTION>transit identifier</DESCRIPTION>
+</FIELD>
+<FIELD datatype="boolean" name="rv_validity_flag" ucd="meta.code.status">
+<DESCRIPTION>Radial velocity validity flag</DESCRIPTION>
+</FIELD>
+<FIELD datatype="long" name="rv_invalid_reason" ucd="meta.code.qual">
+<DESCRIPTION>The reason why the radial velocity is set as invalid</DESCRIPTION>
+</FIELD>
+<FIELD datatype="boolean" name="vbroad_validity_flag" ucd="meta.code.status">
+<DESCRIPTION>Spectral line broadening validity flag</DESCRIPTION>
+</FIELD>
+<FIELD datatype="short" name="vbroad_invalid_reason" ucd="meta.code.qual">
+<DESCRIPTION>The reason why the spectral line broadening is set as invalid</DESCRIPTION>
+</FIELD>
+<FIELD datatype="boolean" name="grvs_validity_flag" ucd="meta.code.status">
+<DESCRIPTION>Grvs validity flag</DESCRIPTION>
+</FIELD>
+<FIELD datatype="short" name="grvs_invalid_reason" ucd="meta.code.qual">
+<DESCRIPTION>The reason why the Grvs is set as invalid</DESCRIPTION>
+</FIELD>
+<FIELD datatype="boolean" name="emission_lines" ucd="meta.code.status">
+<DESCRIPTION>Flag for emission lines</DESCRIPTION>
+</FIELD>
+<FIELD datatype="boolean" name="rv_assumed_sb2" ucd="meta.code.status">
+<DESCRIPTION>Flag for transits of stars assumed SB2</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="radial_velocity" ucd="spect.dopplerVeloc.opt;em.opt.I" unit="km.s**-1">
+<DESCRIPTION>Radial velocity in the barycentric frame</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="radial_velocity_error" ucd="stat.error;spect.dopplerVeloc.opt;em.opt.I" unit="km.s**-1">
+<DESCRIPTION>Error on the radial velocity</DESCRIPTION>
+</FIELD>
+<FIELD datatype="long" name="radial_velocity_status" ucd="meta.code.status">
+<DESCRIPTION>Status of the radial velocity</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="rad_vel_bary_corr" ucd="spect.dopplerVeloc;arith.diff" unit="km.s**-1">
+<DESCRIPTION>Barycentric correction</DESCRIPTION>
+</FIELD>
+<FIELD datatype="long" name="obs_time_bary_corr" ref="time_frame" ucd="time.epoch;arith.diff" unit="ns">
+<DESCRIPTION>Barycentric correction of observing time</DESCRIPTION>
+</FIELD>
+<FIELD datatype="double" name="obs_time_rv" ref="time_frame" ucd="time.epoch" unit="d">
+<DESCRIPTION>Observing time</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="raw_radial_velocity_error" ucd="stat.error;spect.dopplerVeloc" unit="km.s**-1">
+<DESCRIPTION>The uncertainty provided by the model</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="radial_velocity_mc_error" ucd="stat.error;spect.dopplerVeloc" unit="km.s**-1">
+<DESCRIPTION>MonteCarlo error on spectroscopic radial velocity</DESCRIPTION>
+</FIELD>
+<FIELD arraysize="*" datatype="float" name="els_probability" ucd="stat.probability">
+<DESCRIPTION>Probability of having emission lines</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="rv_outlier_probability" ucd="stat.probability">
+<DESCRIPTION>Probability for radial velocity to be an outlier</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="rv_outlier_condition" ucd="stat.probability">
+<DESCRIPTION>Condition for radial velocity to be an outlier in the time series</DESCRIPTION>
+</FIELD>
+<FIELD datatype="short" name="outlier_status" ucd="meta.code.status">
+<DESCRIPTION>Outlier status of this transit</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="vbroad" ucd="spect.line.broad;em.opt.I" unit="km.s**-1">
+<DESCRIPTION>Spectral line broadening</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="vbroad_error" ucd="stat.error;spect.line.broad;em.opt.I" unit="km.s**-1">
+<DESCRIPTION>Uncertainty on the spectral line broadening</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="grvs_flux" ucd="phot.flux;em.opt.I" unit="'electron'.s**-1">
+<DESCRIPTION>Total flux of the system</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="grvs_flux_error" ucd="stat.error;phot.flux;em.opt.I" unit="'electron'.s**-1">
+<DESCRIPTION>Error on the total flux</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="grvs_mag" ucd="phot.mag;em.opt.I" unit="mag">
+<DESCRIPTION>Grvs magnitude of the system</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="grvs_mag_error" ucd="stat.error;phot.mag;em.opt.I" unit="mag">
+<DESCRIPTION>Grvs magnitude error</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="grvs_zero_point" ucd="arith.zp;phot.mag" unit="mag">
+<DESCRIPTION>Grvs zero point for this transit</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="expected_sig_to_noise" ucd="stat.snr">
+<DESCRIPTION>The signal to noise expected</DESCRIPTION>
+</FIELD>
+<FIELD datatype="float" name="rv_systematic_corr" ucd="spect.dopplerVeloc;arith.diff" unit="km.s**-1">
+<DESCRIPTION>The correction applied to the radial velocity</DESCRIPTION>
+</FIELD>
+<DATA>
+<BINARY2>
+<STREAM encoding='base64'>
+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
+</STREAM>
+</BINARY2>
+</DATA>
+</TABLE>
+</RESOURCE>
+</VOTABLE>
