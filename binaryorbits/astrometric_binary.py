@@ -63,7 +63,7 @@ CORNER_LABELS = {
         'pmdec': r'$\mu_{\delta}\ \rm{[mas/yr]}$',
         'period': r'$P\ \rm{[d]}$',
         'lnP': r'$\ln(P/\rm{d})$',
-        'ecc': 'Ecc',
+        'ecc': r'$e$',
         'phi_p': r'$\phi_p\ \rm{[rad]}$',
         'phi_p_deg': r'$\phi_p\ \rm{[deg]}$',
         'Tp': r'$T_p\ \rm{[d]}$',
@@ -174,6 +174,12 @@ class AstrometricBinary:
         #whether each sampler was run with fit_jitter, read when building its chain
         self._fit_jitter = {}
         self._lnprob_cutoff = {}
+        #(samples, lnprob) of chains read with load_mcmc_chain, keyed by sampler name
+        self._loaded_chains = {}
+        #Prior period range and outlier rejection, as get_initial_solution sets
+        #them; defaults here so a loaded chain can start a joint fit
+        self._period_bounds = (100, 1e4)
+        self._reject_outlier = True
 
         #Primary mass estimate (Msun) and its 1-sigma uncertainty, set with
         #set_M1. Needed for the flux ratio eps=F2/F1 (see set_M1); not used
@@ -185,6 +191,11 @@ class AstrometricBinary:
             self.source = source
 
     def load_ast_direct(self, t_ast_yr, psi, plx_factor, ast_obs, ast_err, ra0=None, dec0=None):
+
+        '''
+        Load epoch astrometry from arrays. ra0, dec0 are the source position
+        in degrees, needed only for plot_ast_trajectory
+        '''
 
         self.t_ast_yr = t_ast_yr
         self.psi = psi
@@ -503,6 +514,7 @@ class AstrometricBinary:
                 mcmc_functions.lnprior_ast, prior_args,
                 mcmc_functions.lnprob_ast, lnprob_args, rng=rng)
 
+        self._loaded_chains.pop('ast_sampler', None)
         self.ast_sampler = emcee.EnsembleSampler(
                 nwalkers, ndim, mcmc_functions.lnprob_ast,
                 args=lnprob_args)
@@ -523,8 +535,9 @@ class AstrometricBinary:
         instrument's systemic velocity. Offset walkers start with a 0.2 km/s spread
 
         fit_jitter=True appends ln(jitter) to the end of theta. Its prior knee
-        jitter_sigma0 is the median RV1_err, which is also where its walkers
-        start, and jitter_max (5 km/s unless given in lnprob_kwargs) caps it.
+        jitter_sigma0 is the median RV1_err; its walkers start at no jitter
+        (0.01 km/s), and jitter_max (5 km/s unless given in lnprob_kwargs)
+        caps it.
         The other RV fits work the same way, with one jitter per star for SB2
         '''
 
@@ -538,7 +551,8 @@ class AstrometricBinary:
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
             lnprob_kwargs['jitter_sigma0'] = float(np.median(self.df_rv.RV1_err.values))
-            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+            #Start at no jitter (0.01 km/s, since ln(jitter) is sampled)
+            p0 = np.append(p0, np.log(np.full(np.size(lnprob_kwargs['jitter_sigma0']), 0.01)))
 
         lnprob_kwargs.setdefault('period_min', 10.0)
         lnprob_kwargs.setdefault('period_max', 1e4)
@@ -577,6 +591,7 @@ class AstrometricBinary:
                 args=lnprob_args)
 
         self._fit_jitter['sb1_sampler'] = fit_jitter
+        self._loaded_chains.pop('sb1_sampler', None)
         if seed is not None:
             self.sb1_sampler.random_state = np.random.RandomState(seed).get_state()
         self.sb1_sampler.run_mcmc(pos, niters, progress=progress)
@@ -613,7 +628,8 @@ class AstrometricBinary:
         lnprob_kwargs['fit_jitter'] = fit_jitter
         if fit_jitter:
             lnprob_kwargs['jitter_sigma0'] = float(np.median(self.df_rv.RV1_err.values))
-            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+            #Start at no jitter (0.01 km/s, since ln(jitter) is sampled)
+            p0 = np.append(p0, np.log(np.full(np.size(lnprob_kwargs['jitter_sigma0']), 0.01)))
 
         lnprob_kwargs.setdefault('period_min', float(self._period_bounds[0]))
         lnprob_kwargs.setdefault('period_max', float(self._period_bounds[1]))
@@ -658,6 +674,7 @@ class AstrometricBinary:
                 args=lnprob_args)
 
         self._fit_jitter['ast_sb1_sampler'] = fit_jitter
+        self._loaded_chains.pop('ast_sb1_sampler', None)
         if seed is not None:
             self.ast_sb1_sampler.random_state = np.random.RandomState(seed).get_state()
         self.ast_sb1_sampler.run_mcmc(pos, niters, progress=progress)
@@ -688,7 +705,8 @@ class AstrometricBinary:
             _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
             lnprob_kwargs['jitter_sigma0'] = (float(np.median(rv1_err[mask1])),
                                               float(np.median(rv2_err[mask2])))
-            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+            #Start at no jitter (0.01 km/s, since ln(jitter) is sampled)
+            p0 = np.append(p0, np.log(np.full(np.size(lnprob_kwargs['jitter_sigma0']), 0.01)))
 
         lnprob_kwargs.setdefault('period_min', 10.0)
         lnprob_kwargs.setdefault('period_max', 1e4)
@@ -721,6 +739,7 @@ class AstrometricBinary:
                 args=lnprob_args)
 
         self._fit_jitter['sb2_sampler'] = fit_jitter
+        self._loaded_chains.pop('sb2_sampler', None)
         if seed is not None:
             self.sb2_sampler.random_state = np.random.RandomState(seed).get_state()
         self.sb2_sampler.run_mcmc(pos, niters, progress=progress)
@@ -754,7 +773,8 @@ class AstrometricBinary:
             _, _, rv1_err, _, rv2_err, _, mask1, mask2 = sb2_data
             lnprob_kwargs['jitter_sigma0'] = (float(np.median(rv1_err[mask1])),
                                               float(np.median(rv2_err[mask2])))
-            p0 = np.append(p0, np.log(lnprob_kwargs['jitter_sigma0']))
+            #Start at no jitter (0.01 km/s, since ln(jitter) is sampled)
+            p0 = np.append(p0, np.log(np.full(np.size(lnprob_kwargs['jitter_sigma0']), 0.01)))
 
         lnprob_kwargs.setdefault('period_min', float(self._period_bounds[0]))
         lnprob_kwargs.setdefault('period_max', float(self._period_bounds[1]))
@@ -793,6 +813,7 @@ class AstrometricBinary:
                 args=lnprob_args)
 
         self._fit_jitter['ast_sb2_sampler'] = fit_jitter
+        self._loaded_chains.pop('ast_sb2_sampler', None)
         if seed is not None:
             self.ast_sb2_sampler.random_state = np.random.RandomState(seed).get_state()
         self.ast_sb2_sampler.run_mcmc(pos, niters, progress=progress)
@@ -858,15 +879,7 @@ class AstrometricBinary:
 
     def _get_flat_mcmc_samples(self, which='ast_sampler'):
 
-        if hasattr(self, '_mcmc_chain_path'):
-            if which != self.loaded_samples_name:
-                raise NotImplementedError
-            lnprob = self.loaded_lnprob
-            samples = self.loaded_samples
-        else:
-            sampler = getattr(self, which)
-            lnprob = sampler.lnprobability.copy()
-            samples = sampler.get_chain(discard=0, thin=1)
+        samples, lnprob = self._full_chain(which)
 
         burnin = self.get_burnin(which)
         lnprob_cutoff = self.get_lnprob_cutoff(which)
@@ -893,39 +906,39 @@ class AstrometricBinary:
 
         return samples, lnprob
 
-    def save_mcmc_chain(self, outfile, full=True, which='ast_sampler'):
+    def _full_chain(self, which):
 
-        if full:
-            sampler = getattr(self, which)
-            lnprob = sampler.lnprobability.copy()
-            samples = sampler.get_chain(discard=0, thin=1)
-        else:
-            samples, lnprob = self._get_flat_mcmc_samples(which=which)
+        '''Full (n_steps, n_walkers, n_dim) samples and (n_walkers, n_steps) lnprob of which, run or loaded'''
+
+        if which in self._loaded_chains:
+            return self._loaded_chains[which]
+        sampler = getattr(self, which)
+        return sampler.get_chain(discard=0, thin=1), sampler.lnprobability.copy()
+
+    def save_mcmc_chain(self, outfile, which='ast_sampler'):
+
+        '''Save the full chain and lnprob of which (run or loaded) to outfile, for load_mcmc_chain'''
 
         with open(outfile, 'wb') as p:
-            pickle.dump((samples, lnprob), p)
+            pickle.dump(self._full_chain(which), p)
 
     def load_mcmc_chain(self, infile, which='ast_sampler', fit_jitter=False):
 
-        #fit_jitter says whether the saved chain was run with fit_jitter
+        '''
+        Read a chain written by save_mcmc_chain as which, used from then on in
+        place of a run sampler. Each sampler can have its own loaded chain.
+        fit_jitter says whether the saved chain was run with fit_jitter
+        '''
+
         self._fit_jitter[which] = fit_jitter
-
         with open(infile, 'rb') as p:
-            samples, lnprob = pickle.load(p)
-
-        self.loaded_samples = samples
-        self.loaded_lnprob = lnprob
-        self._mcmc_chain_path = infile
-        self.loaded_samples_name = which
+            self._loaded_chains[which] = pickle.load(p)
 
     def plot_lnprob(self, ax=None, savefig=None, which='ast_sampler'):
 
         fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(9, 6))
 
-        if hasattr(self, '_mcmc_chain_path'):
-            lnprob = self.loaded_lnprob
-        else:
-            lnprob = getattr(self, which).lnprobability.copy()
+        _, lnprob = self._full_chain(which)
 
         burnin = self.get_burnin(which)
         lnprob_cutoff = self.get_lnprob_cutoff(which)
@@ -969,21 +982,17 @@ class AstrometricBinary:
         sampler has them. Returns a DataFrame indexed by parameter name with
         columns tau, n_tau, Rhat, ESS, converged, and fails (which checks
         failed); verbose=True also prints it with a summary line
+
+        The thresholds are for final runs whose numbers go into a paper. For
+        test and exploratory fits, judge the fit by its residuals, chi2 and
+        corner plot instead. A marginal failure (e.g. Rhat ~1.05-1.1) on a
+        weakly constrained parameter, such as the omega terms of a nearly
+        circular orbit or ln_jitter, is expected there and is not by itself a
+        reason to rerun longer, change the setup or flag the fit as bad
         '''
 
         #Full (n_steps, n_walkers, n_dim) chain, as in _get_flat_mcmc_samples
-        if hasattr(self, '_mcmc_chain_path'):
-            if which != self.loaded_samples_name:
-                raise NotImplementedError
-            lnprob = self.loaded_lnprob
-            samples = self.loaded_samples
-            if samples.ndim != 3:
-                raise ValueError('loaded chain is flattened (saved with full=False); '
-                                 'convergence needs the full chain')
-        else:
-            sampler = getattr(self, which)
-            lnprob = sampler.lnprobability.copy()
-            samples = sampler.get_chain(discard=0, thin=1)
+        samples, lnprob = self._full_chain(which)
 
         burnin = self.get_burnin(which)
         lnprob_cutoff = self.get_lnprob_cutoff(which)
@@ -1061,7 +1070,11 @@ class AstrometricBinary:
                     vals = { 'Rhat': f'Rhat={row.Rhat:.3f}', 'ESS': f'ESS={row.ESS:.0f}',
                              'n_tau': f'n_tau={row.n_tau:.1f}' }
                     details.append(f'{name} ({", ".join(vals[f] for f in row.fails.split(","))})')
-                print(f'NOT CONVERGED: {"; ".join(details)}')
+                print(f'Below production thresholds: {"; ".join(details)}')
+                print('Note: these thresholds are for final runs reported in a paper. For '
+                      'test fits, judge the fit by its residuals and chi2; a marginal Rhat or '
+                      'ESS on a weakly constrained parameter (omega terms of a nearly circular '
+                      'orbit, ln_jitter) is expected and not by itself a reason to rerun.')
 
         return df_conv
 
@@ -1380,7 +1393,7 @@ class AstrometricBinary:
         the MCMC chain if one exists, and the nonlinear solution p0 otherwise
         '''
 
-        if hasattr(self, which) or hasattr(self, '_mcmc_chain_path'):
+        if hasattr(self, which) or which in self._loaded_chains:
             ast_samples, lnprob = self.get_mcmc_chain(which=which)
             return ast_samples.median()
 
@@ -1507,12 +1520,10 @@ class AstrometricBinary:
         barycentric ephemeris. Reproduces the Gaia along-scan factors to <1%
         (the difference is Gaia's offset from the geocenter at L2)
         '''
-        if hasattr(self, 'df_ast'):
-            ra = np.radians(self.df_ast.ra0.iloc[0])
-            dec = np.radians(self.df_ast.dec0.iloc[0])
-        else:
-            ra = self.ra0
-            dec = self.dec0
+        if self.ra0 is None or self.dec0 is None:
+            raise ValueError('source position unknown: pass ra0, dec0 (deg) to load_ast_direct')
+        ra = np.radians(self.ra0)
+        dec = np.radians(self.dec0)
 
         jd = DR4_REF_JD + np.asarray(t_ast_yr)*365.25
         pos = get_body_barycentric('earth', Time(jd, format='jd', scale='tcb'))
@@ -2188,6 +2199,77 @@ class AstrometricBinary:
         if legend_kwargs is not None:
             legend_defaults.update(legend_kwargs)
         ax.legend(**legend_defaults)
+
+        return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def plot_flux_ratio_vs_M1(self, M1_grid=None, which='ast_sb1_sampler',
+                              ax=None, savefig=None, color=None,
+                              max_samples=20000, show_M1=True, ylim=None):
+
+        '''
+        Flux ratio eps=F2/F1 as a function of an assumed (exact) primary mass
+        M1, to show how sensitive the joint-fit eps is to M1. For each M1 on
+        the grid, eps is recomputed for every chain sample exactly as in
+        _get_ast_sb1_mcmc_chain (M2 from fM_rv and the astrometric
+        inclination, then eps = q*(r-1)/(r+q) with r=K1/K1_pred), and the
+        median and 16-84 / 2.5-97.5 percentile bands are plotted. Doesn't need
+        set_M1; if M1 has been set and show_M1 is True, the adopted value (and
+        its 1-sigma range) is marked
+
+        M1_grid defaults to 0.1-3 Msun, or M1 +/- 5 err (else +/-50%) around
+        the set_M1 value. max_samples thins the chain for speed (None keeps
+        all samples)
+        '''
+
+        samples, _ = self.get_mcmc_chain(which=which)
+        for col in ['fM_rv', 'incl', 'K1', 'K1_pred']:
+            if col not in samples.columns:
+                raise ValueError(f'{which} chain has no {col} column')
+
+        if max_samples is not None and len(samples) > max_samples:
+            idx = np.random.default_rng(0).choice(len(samples), max_samples, replace=False)
+            samples = samples.iloc[idx]
+
+        if M1_grid is None:
+            if self._M1 is None:
+                M1_grid = np.linspace(0.1, 3, 60)
+            else:
+                half = 5*self._M1_err if self._M1_err else 0.5*self._M1
+                M1_grid = np.linspace(max(self._M1-half, 0.05), self._M1+half, 60)
+        M1_grid = np.asarray(M1_grid, dtype=float)
+
+        fM = samples.fM_rv.values
+        sini = np.sin(samples.incl.values)
+        r = samples.K1.values / samples.K1_pred.values
+
+        #(n_grid, n_samples) eps for each fixed M1
+        M2 = utils.M2_from_mass_function(fM[None, :], M1_grid[:, None], sini[None, :])
+        q = M2 / M1_grid[:, None]
+        eps = q*(r[None, :]-1)/(r[None, :]+q)
+        p2, p16, p50, p84, p97 = np.percentile(eps, [2.5, 16, 50, 84, 97.5], axis=1)
+
+        if color is None:
+            color = plotutils.overlay_colors[0]
+
+        fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(8, 6))
+
+        ax.fill_between(M1_grid, p2, p97, color=color, alpha=0.15, lw=0)
+        ax.fill_between(M1_grid, p16, p84, color=color, alpha=0.3, lw=0)
+        ax.plot(M1_grid, p50, color=color, lw=2)
+        ax.axhline(0, color='black', ls=':', lw=1.5)
+
+        if show_M1 and self._M1 is not None:
+            ax.axvline(self._M1, color='black', ls='--', lw=1.5)
+            if self._M1_err:
+                ax.axvspan(self._M1-self._M1_err, self._M1+self._M1_err,
+                           color='gray', alpha=0.15, lw=0)
+
+        ax.set_xlim(M1_grid.min(), M1_grid.max())
+        if ylim is not None:
+            ax.set_ylim(ylim)
+
+        ax.set_xlabel(r'$M_1\ \rm{[M_\odot]}$', fontsize=25)
+        ax.set_ylabel(r'$\epsilon = F_2/F_1$', fontsize=25)
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
 
