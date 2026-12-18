@@ -59,6 +59,7 @@ CORNER_LABELS = {
         'ra_off': r'$\Delta\alpha^*\ \rm{[mas]}$',
         'dec_off': r'$\Delta\delta\ \rm{[mas]}$',
         'plx': r'$\varpi\ \rm{[mas]}$',
+        'plx_corr': r'$\varpi_{\rm{corr}}\ \rm{[mas]}$',
         'pmra': r'$\mu_{\alpha^*}\ \rm{[mas/yr]}$',
         'pmdec': r'$\mu_{\delta}\ \rm{[mas/yr]}$',
         'period': r'$P\ \rm{[d]}$',
@@ -103,6 +104,7 @@ CORNER_UNITS = {
         'ra_off': r'$\rm{[mas]}$',
         'dec_off': r'$\rm{[mas]}$',
         'plx': r'$\rm{[mas]}$',
+        'plx_corr': r'$\rm{[mas]}$',
         'pmra': r'$\rm{[mas/yr]}$',
         'pmdec': r'$\rm{[mas/yr]}$',
         'period': r'$[\rm{d}]$',
@@ -186,6 +188,12 @@ class AstrometricBinary:
         #by any of the fits themselves
         self._M1 = None
         self._M1_err = None
+
+        #Parallax zero point (mas) and its 1-sigma uncertainty, set with
+        #set_parallax_bias. Only enters the derived quantities through
+        #plx_corr = plx - bias; not used by any of the fits themselves
+        self._plx_bias = None
+        self._plx_bias_err = None
 
         if source is not None:
             self.source = source
@@ -877,6 +885,54 @@ class AstrometricBinary:
         M1 = rng.normal(self._M1, self._M1_err, size=n)
         return np.clip(M1, 1e-3, None)
 
+    def set_parallax_bias(self, value, err=None):
+
+        '''
+        Set the parallax zero point (mas), signed as in the Gaia column
+        gaia_source.tentative_parallax_bias (typically about -0.05 mas), with
+        optional 1-sigma uncertainty err. The bias is subtracted from the
+        fitted parallax, plx_corr = plx - bias, and plx_corr replaces plx in
+        the derived quantities that convert a0 from mas to AU (fM, K1_pred,
+        a1_m_a0, and the eps that follow from them). The fits are not
+        affected: the epoch astrometry is not corrected for the bias, so the
+        sampled plx stays the raw parallax
+
+        value=None removes the correction. err=None means the bias is treated
+        as exact; otherwise it is drawn from N(value, err) per chain sample
+        so its uncertainty propagates
+        '''
+
+        if err is not None and err < 0:
+            raise ValueError('parallax bias err must be non-negative')
+        if value is None:
+            err = None
+
+        self._plx_bias = value
+        self._plx_bias_err = err
+
+    def get_parallax_bias(self):
+        '''Return (bias, bias_err), both None if set_parallax_bias has not been called'''
+        return self._plx_bias, self._plx_bias_err
+
+    def _draw_parallax_bias(self, n):
+
+        '''
+        n values of the parallax bias (mas) to subtract from a chain's plx:
+        zeros if no bias was set, a constant array if no err was set, and
+        N(bias, err) otherwise. The rng seed is fixed so repeated calls
+        return the same chain, and differs from the M1 seed (see
+        _get_ast_sb1_mcmc_chain) so the two sets of draws are independent
+        '''
+
+        if self._plx_bias is None:
+            return np.zeros(n)
+
+        if self._plx_bias_err is None or self._plx_bias_err == 0:
+            return np.full(n, self._plx_bias, dtype=float)
+
+        rng = np.random.default_rng(1)
+        return rng.normal(self._plx_bias, self._plx_bias_err, size=n)
+
     def _get_flat_mcmc_samples(self, which='ast_sampler'):
 
         samples, lnprob = self._full_chain(which)
@@ -1120,18 +1176,23 @@ class AstrometricBinary:
         ast_samples['omega_deg'] = np.degrees(ast_samples.omega.values)
         ast_samples['incl_deg'] = np.degrees(ast_samples.incl.values)
 
+        #Parallax with the zero point removed (equal to plx if no bias was
+        #set, see set_parallax_bias); used for every mas -> AU conversion
+        ast_samples['plx_corr'] = ( ast_samples.plx.values -
+                                    self._draw_parallax_bias(len(ast_samples)) )
+
         #Astrometric mass function in Msun
-        ast_samples['fM'] = ( (ast_samples.a0.values/ast_samples.plx.values)**3 /
+        ast_samples['fM'] = ( (ast_samples.a0.values/ast_samples.plx_corr.values)**3 /
                               (ast_samples.period.values/365.25)**2 )
 
         #Predicted K1 (km/s) for a dark companion (eps=F2/F1=0): the
         #photocenter is the primary, so a0=a1 and
-        #K1 = 2*pi*a1*sin(i)/(P*sqrt(1-e^2)). a1=a0/plx in AU, P in days,
+        #K1 = 2*pi*a1*sin(i)/(P*sqrt(1-e^2)). a1=a0/plx_corr in AU, P in days,
         #and AU_PER_DAY_KMS converts AU/day to km/s. Compare to the K1
         #measured from the RVs -- K1_meas/K1_pred = a1/a0 >= 1, growing with
         #the companion's light fraction
         ast_samples['K1_pred'] = ( AU_PER_DAY_KMS * 2*np.pi *
-                                   (ast_samples.a0.values/ast_samples.plx.values) *
+                                   (ast_samples.a0.values/ast_samples.plx_corr.values) *
                                    np.sin(ast_samples.incl.values) /
                                    (ast_samples.period.values *
                                     np.sqrt(1-ast_samples.ecc.values**2)) )
@@ -1174,7 +1235,8 @@ class AstrometricBinary:
         Derived columns shared by the joint ast+RV chains (ast_sb1_sampler and
         ast_sb2_sampler): Tp, Campbell elements (omega_ast is the TI-implied
         value), degree angles, both mass functions, K1_pred, and the x, y
-        aliases. Modifies joint_samples in place and returns it
+        aliases. Modifies joint_samples in place and returns it. The
+        plx_corr column (see set_parallax_bias) must already be there
         '''
 
         #Periastron time in days relative to the reference epoch
@@ -1202,7 +1264,7 @@ class AstrometricBinary:
         joint_samples['incl_deg'] = np.degrees(joint_samples.incl.values)
 
         #Astrometric mass function in Msun
-        joint_samples['fM'] = ( (joint_samples.a0.values/joint_samples.plx.values)**3 /
+        joint_samples['fM'] = ( (joint_samples.a0.values/joint_samples.plx_corr.values)**3 /
                                  (joint_samples.period.values/365.25)**2 )
 
         #Spectroscopic mass function in Msun, P in days and K1 in km/s
@@ -1216,7 +1278,7 @@ class AstrometricBinary:
         #K1/K1_pred = a1/a0 per sample is an internal consistency check
         #(the same information as a1_m_a0 below, expressed as a ratio)
         joint_samples['K1_pred'] = ( AU_PER_DAY_KMS * 2*np.pi *
-                                      (joint_samples.a0.values/joint_samples.plx.values) *
+                                      (joint_samples.a0.values/joint_samples.plx_corr.values) *
                                       np.sin(joint_samples.incl.values) /
                                       (joint_samples.period.values *
                                        np.sqrt(1-joint_samples.ecc.values**2)) )
@@ -1241,6 +1303,10 @@ class AstrometricBinary:
         ast_sb1_samples['period'] = np.exp(ast_sb1_samples.lnP.values)   #period in days
         for col in jitter_cols:
             ast_sb1_samples[col[3:]] = np.exp(ast_sb1_samples[col].values)   #jitter in km/s
+
+        #Parallax with the zero point removed (see set_parallax_bias)
+        ast_sb1_samples['plx_corr'] = ( ast_sb1_samples.plx.values -
+                            self._draw_parallax_bias(len(ast_sb1_samples)) )
 
         ast_sb1_samples = self._add_joint_derived(ast_sb1_samples)
 
@@ -1278,7 +1344,7 @@ class AstrometricBinary:
         #itself needs a_rel, which needs an assumed M1 (no K2 to get it from)
         a1 = (ast_sb1_samples.K1.values*u.km/u.s)*(ast_sb1_samples.period.values*u.day)*np.sqrt(1-ast_sb1_samples.ecc.values**2)/(2*np.pi*np.sin(ast_sb1_samples.incl.values))
         a1 = a1.to('AU').value
-        a0_au = ast_sb1_samples.a0.values / ast_sb1_samples.plx.values
+        a0_au = ast_sb1_samples.a0.values / ast_sb1_samples.plx_corr.values
         ast_sb1_samples['a1_m_a0'] = a1 - a0_au
 
         return ast_sb1_samples, lnprob
@@ -1330,7 +1396,7 @@ class AstrometricBinary:
         - M1_sin3i, M2_sin3i, and q = M2/M1 = K1/K2 from the RVs alone
         - M1, M2 from the minimum masses and the astrometric sin(i)
         - a_rel (AU), the relative orbit, from (K1+K2) and sin(i)
-        - eps = F2/F1 from the photocenter orbit a0/plx = |B - beta|*a_rel,
+        - eps = F2/F1 from the photocenter orbit a0/plx_corr = |B - beta|*a_rel,
           with B = q/(1+q) the companion's mass fraction and
           beta = eps/(1+eps) its light fraction
 
@@ -1351,6 +1417,10 @@ class AstrometricBinary:
         ast_sb2_samples['period'] = np.exp(ast_sb2_samples.lnP.values)   #period in days
         for col in jitter_cols:
             ast_sb2_samples[col[3:]] = np.exp(ast_sb2_samples[col].values)   #jitter in km/s
+
+        #Parallax with the zero point removed (see set_parallax_bias)
+        ast_sb2_samples['plx_corr'] = ( ast_sb2_samples.plx.values -
+                            self._draw_parallax_bias(len(ast_sb2_samples)) )
 
         ast_sb2_samples = self._add_joint_derived(ast_sb2_samples)
 
@@ -1374,7 +1444,7 @@ class AstrometricBinary:
         ast_sb2_samples['a_rel'] = a_rel
 
         B = K1 / (K1 + K2)
-        a0_au = ast_sb2_samples.a0.values / ast_sb2_samples.plx.values
+        a0_au = ast_sb2_samples.a0.values / ast_sb2_samples.plx_corr.values
 
         beta = B - a0_au/a_rel
         beta_alt = B + a0_au/a_rel
@@ -1402,7 +1472,14 @@ class AstrometricBinary:
         a0, Omega, w, incl = gaiamock.get_Campbell_elements(
                 A=sol.A, B=sol.B, F=sol.F, G=sol.G)
         sol['a0'], sol['Omega'], sol['omega'], sol['incl'] = a0, Omega, w, incl
-        sol['fM'] = (sol.a0/sol.plx)**3/(sol.period/365.25)**2
+
+        #Parallax with the zero point removed (see set_parallax_bias; the
+        #bias err is only propagated through chains), then fM and K1_pred
+        #as in _get_ast_mcmc_chain
+        sol['plx_corr'] = sol.plx - (self._plx_bias if self._plx_bias is not None else 0)
+        sol['fM'] = (sol.a0/sol.plx_corr)**3/(sol.period/365.25)**2
+        sol['K1_pred'] = ( AU_PER_DAY_KMS * 2*np.pi * (sol.a0/sol.plx_corr) *
+                           np.sin(sol.incl) / (sol.period*np.sqrt(1-sol.ecc**2)) )
 
         #degree versions of the angle columns
         sol['phi_p_deg'] = np.degrees(sol.phi_p)
