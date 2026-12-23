@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 from astropy.coordinates import get_body_barycentric
+from astropy.table import Table
 from astropy.time import Time
 from astropy import units as u
 import arviz as az
@@ -9,6 +10,7 @@ import emcee
 import inspect
 import matplotlib.pyplot as plt
 from matplotlib.legend_handler import HandlerTuple
+from matplotlib.patches import ConnectionPatch, Rectangle
 from matplotlib import rc
 rc('text', usetex=True)
 import numpy as np
@@ -16,6 +18,7 @@ import pandas as pd
 import pickle
 
 from . import gaia_data
+from . import imaging_fitter
 from . import mcmc_functions
 from . import plotutils
 from . import utils
@@ -45,9 +48,15 @@ mcmc_cols_sb2 = ['K1', 'K2', 'gamma', 'phi_p', 'x', 'y', 'lnP']
 
 mcmc_cols_ast_sb2 = mcmc_cols + ['K1', 'K2', 'gamma', 'omega']
 
+#RV + Gaia astrometry + imaging separation (imaging_fitter), with or without
+#the HGCA proper motions. The linear astrometric terms are not sampled
+mcmc_cols_ast_sb1_sep = ['K1', 'gamma', 'phi_p', 'x', 'y', 'lnP', 'a_mas', 'cosi',
+                         'dist', 'Omega', 'flux_ratio', 'ln_sigma_ast']
+
 #Index of phi_p in theta for each sampler; the chains are wrapped on it
 phi_p_index = {'ast_sampler': 7, 'sb1_sampler': 2, 'ast_sb1_sampler': 7,
-               'sb2_sampler': 3, 'ast_sb2_sampler': 7}
+               'sb2_sampler': 3, 'ast_sb2_sampler': 7,
+               'ast_sb1_sep_sampler': 2, 'ast_sb1_sep_hgca_sampler': 2}
 
 #M sin^3(i) in Msun from P in days and K in km/s: 1 day * (1 km/s)^3 / (2*pi*G),
 #the same constant as the spectroscopic mass function
@@ -98,7 +107,14 @@ CORNER_LABELS = {
         'a_rel': r'$a_{\rm{rel}}\ \rm{[AU]}$',
         'eps_alt': r'$\epsilon_{\rm{alt}}=F_2/F_1$',
         'jitter1': r'$s_1\ \rm{[km/s]}$',
-        'jitter2': r'$s_2\ \rm{[km/s]}$'}
+        'jitter2': r'$s_2\ \rm{[km/s]}$',
+        'a_mas': r'$a\ \rm{[mas]}$',
+        'a_au': r'$a\ \rm{[AU]}$',
+        'cosi': r'$\cos i$',
+        'dist': r'$d\ \rm{[pc]}$',
+        'flux_ratio': r'$F_2/F_1\ (G)$',
+        'sigma_ast': r'$\sigma_{\rm{ast}}\ \rm{[mas]}$',
+        'mtot': r'$M_{\rm{tot}}\ \rm{[M_\odot]}$'}
 
 CORNER_UNITS = {
         'ra_off': r'$\rm{[mas]}$',
@@ -143,7 +159,14 @@ CORNER_UNITS = {
         'a_rel': r'$\rm{[AU]}$',
         'eps_alt': '',
         'jitter1': r'$\rm{[km/s]}$',
-        'jitter2': r'$\rm{[km/s]}$'}
+        'jitter2': r'$\rm{[km/s]}$',
+        'a_mas': r'$\rm{[mas]}$',
+        'a_au': r'$\rm{[AU]}$',
+        'cosi': '',
+        'dist': r'$\rm{[pc]}$',
+        'flux_ratio': '',
+        'sigma_ast': r'$\rm{[mas]}$',
+        'mtot': r'$\rm{[M_\odot]}$'}
 
 #Per-sampler label overrides: the joint chain carries both fM/fM_rv and
 #omega/omega_ast, so its generic labels are qualified to tell them apart
@@ -166,7 +189,13 @@ DEFAULT_CORNER_PARAMS = {
                            'K1', 'gamma', 'omega', 'omega_ast'],
         'sb2_sampler': ['K1', 'K2', 'gamma', 'T0', 'ecc', 'omega', 'period'],
         'ast_sb2_sampler': ['plx', 'period', 'ecc', 'Tp', 'a0', 'incl',
-                            'K1', 'K2', 'gamma', 'omega', 'omega_ast']}
+                            'K1', 'K2', 'gamma', 'omega', 'omega_ast'],
+        'ast_sb1_sep_sampler': ['K1', 'gamma', 'period', 'ecc', 'omega_deg', 'a_mas',
+                                'incl_deg', 'Omega_deg', 'dist', 'flux_ratio',
+                                'sigma_ast', 'M1', 'M2'],
+        'ast_sb1_sep_hgca_sampler': ['K1', 'gamma', 'period', 'ecc', 'omega_deg', 'a_mas',
+                                     'incl_deg', 'Omega_deg', 'dist', 'flux_ratio',
+                                     'sigma_ast', 'M1', 'M2']}
 
 class AstrometricBinary:
 
@@ -329,6 +358,35 @@ class AstrometricBinary:
         for i in range(len(self.offset_instruments)):
             offset_group[offset_instrument == self.offset_instruments[i]] = i
         self.df_rv['offset_group'] = offset_group
+
+    def load_sep(self, jd, sep, sep_err):
+
+        '''
+        Load projected angular separations from imaging for
+        run_ast_sb1_sep_mcmc: epochs in JD, separations and errors in mas.
+        One or several epochs. The epochs are stored in days since
+        DR4_REF_JD, like the RV times
+        '''
+
+        self.t_sep = np.atleast_1d(np.asarray(jd, dtype=float)) - DR4_REF_JD
+        self.sep = np.atleast_1d(np.asarray(sep, dtype=float))
+        self.sep_err = np.atleast_1d(np.asarray(sep_err, dtype=float))
+
+    def load_hgca(self, path, hip_id):
+
+        '''
+        Load the star's row of the Hipparcos-Gaia Catalog of Accelerations
+        (EDR3 version, Brandt 2021) from the FITS file at path, for
+        run_ast_sb1_sep_mcmc(use_hgca=True)
+        '''
+
+        hgca_table = Table.read(path)
+        rows = hgca_table[hgca_table['hip_id'] == hip_id]
+        if len(rows) != 1:
+            raise ValueError(f'{len(rows)} HGCA rows with hip_id {hip_id}')
+
+        self.hgca_row = rows[0]
+        self.hgca = imaging_fitter.hgca_data(self.hgca_row)
 
     def _rv_offset_cols(self):
 
@@ -686,6 +744,157 @@ class AstrometricBinary:
         if seed is not None:
             self.ast_sb1_sampler.random_state = np.random.RandomState(seed).get_state()
         self.ast_sb1_sampler.run_mcmc(pos, niters, progress=progress)
+
+    def run_ast_sb1_sep_mcmc(self, init_from='sb1_sampler', niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False,
+                             use_hgca=False, moves=None, pos=None, progress=True, seed=None,
+                             **lnprob_kwargs):
+
+        '''
+        Joint MCMC sampling of the single-lined RV orbit, the Gaia epoch
+        astrometry, and the imaging separation(s) from load_sep, with the
+        model in imaging_fitter. use_hgca=True adds the Hipparcos-Gaia
+        proper motions from load_hgca. The sampler is stored as
+        ast_sb1_sep_sampler, or ast_sb1_sep_hgca_sampler with use_hgca
+
+        Priors are set through lnprob_kwargs, the keyword arguments of
+        imaging_fitter.lnprob: e.g. flux_ratio_mu and flux_ratio_sigma for
+        a Gaussian on the G-band flux ratio (flat without them),
+        distance_mu and distance_sigma, period_min and period_max. Omega
+        is bounded to [Omega_min, Omega_min + 2 pi), Omega_min=0 by
+        default; pass e.g. Omega_min=-np.pi if the posterior piles up
+        against 0 or 2 pi
+
+        The walkers start from an earlier fit on this object, init_from:
+
+        'sb1_sampler' (RVs only): the RV parameters, offsets, and jitter
+            start in a ball around that chain's best sample. cosi and Omega
+            are drawn uniformly over their prior ranges, and the distance
+            starts at the parallax of a linear 5-parameter fit to the
+            astrometry
+        'ast_sb1_sampler' (RVs + astrometry): as above for the RV
+            parameters; cosi, Omega, and the distance start in a ball
+            around the values implied by that chain's best sample
+
+        In both cases the parameters neither earlier fit has are drawn
+        broadly: a_mas uniform between 0.5 and 2 times the mean measured
+        separation, the flux ratio from its prior if one is given and
+        uniform on (0, 1) otherwise, and the astrometric jitter around the
+        median along-scan error. Walkers outside the prior are redrawn
+
+        pos, an (nwalkers, ndim) array in imaging_fitter's theta order,
+        replaces all of this. moves is passed to emcee.EnsembleSampler
+        '''
+
+        which = 'ast_sb1_sep_hgca_sampler' if use_hgca else 'ast_sb1_sep_sampler'
+        n_offsets = len(self.offset_instruments) - 1
+
+        lnprob_kwargs['fit_jitter'] = fit_jitter
+        if fit_jitter:
+            lnprob_kwargs['jitter_sigma0'] = float(np.median(self.df_rv.RV1_err.values))
+
+        rv_data = (self.df_rv.JD.values.astype(float),
+                   self.df_rv.RV1.values.astype(float),
+                   self.df_rv.RV1_err.values.astype(float),
+                   self.df_rv.offset_group.values.astype(np.int64))
+        sep_data = (self.t_sep, self.sep, self.sep_err)
+        ast_data = mcmc_functions.package_ast_data(
+                self.t_ast_yr, self.psi, self.plx_factor,
+                self.ast_obs, self.ast_err)
+        hgca = self.hgca if use_hgca else None
+
+        #positional arguments for emcee, as in run_ast_mcmc
+        bound = inspect.signature(imaging_fitter.lnprob.py_func).bind(
+                None, rv_data, sep_data, ast_data, hgca, **lnprob_kwargs)
+        bound.apply_defaults()
+        lnprob_args = tuple(bound.arguments.values())[1:]
+
+        #seed=None draws from the global state (np.random.seed still works);
+        #a seed fixes both the walker starts and emcee's moves
+        rng = np.random if seed is None else np.random.default_rng(seed)
+
+        if pos is None:
+
+            #Best sample of the earlier fit, and the scatter of the ball around it
+            init_samples, init_lnprob = self.get_mcmc_chain(which=init_from)
+            best = init_samples.iloc[np.argmax(init_lnprob)]
+
+            rv_center = np.array([best.K1, best.gamma, best.phi_p, best.x, best.y, best.lnP])
+            rv_scale = pos_scatter*np.maximum(np.abs(rv_center), 1e-2)
+            rv_scale[5] = pos_scatter
+            offset_center = np.array([ best[col] for col in self._rv_offset_cols() ])
+            ln_jitter_center = best['ln_jitter1'] if 'ln_jitter1' in best.index else np.log(0.01)
+
+            if init_from == 'sb1_sampler':
+                #Parallax of a linear 5-parameter fit (ra_off, dec_off, plx, pmra, pmdec)
+                X = np.vstack([np.sin(self.psi), np.cos(self.psi), self.plx_factor,
+                               self.t_ast_yr*np.sin(self.psi),
+                               self.t_ast_yr*np.cos(self.psi)]).T / self.ast_err[:, None]
+                p_5par = np.linalg.lstsq(X, self.ast_obs/self.ast_err, rcond=None)[0]
+                dist_center = 1000/p_5par[2]
+                cosi_center = None
+                Omega_center = None
+            elif init_from == 'ast_sb1_sampler':
+                dist_center = 1000/best.plx
+                cosi_center = np.cos(best.incl)
+                #gaiamock reports Omega in [0, pi) and shifts omega_ast by pi
+                #to compensate; imaging_fitter builds the orbit from the RV omega
+                Omega_center = best.Omega
+                if np.cos(best.omega - best.omega_ast) < 0:
+                    Omega_center += np.pi
+            else:
+                raise ValueError("init_from must be 'sb1_sampler' or 'ast_sb1_sampler', "
+                                 "or pass pos")
+
+            Omega_min = bound.arguments['Omega_min']
+            flux_ratio_mu = bound.arguments['flux_ratio_mu']
+            flux_ratio_sigma = bound.arguments['flux_ratio_sigma']
+
+            def draw():
+                theta = np.empty(imaging_fitter.N_ORBIT + n_offsets + int(fit_jitter))
+                theta[:6] = rv_center + rv_scale*rng.standard_normal(6)
+                theta[6] = np.mean(self.sep)*rng.uniform(0.5, 2)
+                if cosi_center is None:
+                    theta[7] = rng.uniform(-1, 1)
+                    theta[9] = rng.uniform(Omega_min, Omega_min + 2*np.pi)
+                else:
+                    theta[7] = cosi_center + 0.01*rng.standard_normal()
+                    theta[9] = ( Omega_min + (Omega_center - Omega_min) % (2*np.pi) +
+                                 0.01*rng.standard_normal() )
+                theta[8] = dist_center*(1 + 0.01*rng.standard_normal())
+                if np.isnan(flux_ratio_mu):
+                    theta[10] = rng.uniform(0, 1)
+                else:
+                    theta[10] = np.abs(flux_ratio_mu + flux_ratio_sigma*rng.standard_normal())
+                theta[11] = np.log(np.median(self.ast_err)) + 0.2*rng.standard_normal()
+                theta[12:12+n_offsets] = offset_center + pos_scatter*rng.standard_normal(n_offsets)
+                if fit_jitter:
+                    theta[-1] = ln_jitter_center + 0.3*rng.standard_normal()
+                return theta
+
+            pos = np.empty((nwalkers, imaging_fitter.N_ORBIT + n_offsets + int(fit_jitter)))
+            for i in range(nwalkers):
+                for _ in range(10000):
+                    pos[i] = draw()
+                    if np.isfinite(imaging_fitter.lnprob(pos[i], *lnprob_args)):
+                        break
+                else:
+                    raise RuntimeError(
+                        f"Walker {i} still has a non-finite posterior after 10000 "
+                        f"draws; the best sample of {init_from} is probably outside "
+                        "the prior (period_min/period_max, ecc_max), or the "
+                        "separation and RVs cannot be matched inside it")
+
+        pos = np.asarray(pos, dtype=float)
+        sampler = emcee.EnsembleSampler(
+                pos.shape[0], pos.shape[1], imaging_fitter.lnprob,
+                args=lnprob_args, moves=moves)
+        setattr(self, which, sampler)
+
+        self._fit_jitter[which] = fit_jitter
+        self._loaded_chains.pop(which, None)
+        if seed is not None:
+            sampler.random_state = np.random.RandomState(seed).get_state()
+        sampler.run_mcmc(pos, niters, progress=progress)
 
     def run_sb2_mcmc(self, guess, niters=5000, nwalkers=48, pos_scatter=1e-3, fit_jitter=False, lnP_scatter=None, progress=True, seed=None,
                      **lnprob_kwargs):
@@ -1146,6 +1355,8 @@ class AstrometricBinary:
             return self._get_sb2_mcmc_chain(which=which)
         elif which == 'ast_sb2_sampler':
             return self._get_ast_sb2_mcmc_chain(which=which)
+        elif which in ('ast_sb1_sep_sampler', 'ast_sb1_sep_hgca_sampler'):
+            return self._get_ast_sb1_sep_mcmc_chain(which=which)
         else:
             raise ValueError(f'which {which} sampler not recognized')
 
@@ -1349,6 +1560,73 @@ class AstrometricBinary:
 
         return ast_sb1_samples, lnprob
 
+    def _get_ast_sb1_sep_mcmc_chain(self, which='ast_sb1_sep_sampler'):
+
+        '''
+        Chain of the RV + astrometry + separation fit (imaging_fitter), with
+        the derived columns: orbital elements, the relative orbit in AU, the
+        dynamical masses, the photocentre semi-major axis a0, and the
+        best-fit linear astrometric terms of each sample (they are
+        integrated out in the fit, not sampled)
+        '''
+
+        samples, lnprob = self._get_flat_mcmc_samples(which=which)
+
+        jitter_cols = ['ln_jitter1'] if self._fit_jitter.get(which, False) else []
+        df = pd.DataFrame(samples, columns=mcmc_cols_ast_sb1_sep+self._rv_offset_cols()+jitter_cols)
+        df['period'] = np.exp(df.lnP.values)   #period in days
+        for col in jitter_cols:
+            df[col[3:]] = np.exp(df[col].values)   #jitter in km/s
+        df['sigma_ast'] = np.exp(df.ln_sigma_ast.values)   #astrometric jitter in mas
+
+        df['ecc'] = np.square(df.x.values) + np.square(df.y.values)
+        df['omega'] = np.arctan2(df.y.values, df.x.values)
+        df['incl'] = np.arccos(df.cosi.values)
+        df['plx'] = 1000/df.dist.values
+
+        df['phi_p_deg'] = np.degrees(df.phi_p.values)
+        df['omega_deg'] = np.degrees(df.omega.values)
+        df['Omega_deg'] = np.degrees(df.Omega.values)
+        df['incl_deg'] = np.degrees(df.incl.values)
+
+        #Time of periastron passage in days relative to the reference epoch
+        #(T0 as in the RV chains, Tp as in the astrometric ones)
+        df['T0'] = df.phi_p.values * df.period.values / (2*np.pi)
+        df['Tp'] = df.T0.values
+
+        #Relative orbit in AU and the total mass from Kepler's third law;
+        #K1 then splits it through the mass fraction M2/(M1+M2)
+        df['a_au'] = df.a_mas.values*df.dist.values/1000
+        df['mtot'] = df.a_au.values**3 / (df.period.values/365.25)**2
+        a1sini = ( df.K1.values*df.period.values*np.sqrt(1-df.ecc.values**2) /
+                   (2*np.pi*imaging_fitter.AU_PER_DAY_KMS) )
+        frac = a1sini / (df.a_au.values*np.sin(df.incl.values))
+        df['M1'] = (1-frac)*df.mtot.values
+        df['M2'] = frac*df.mtot.values
+        df['q'] = df.M2.values/df.M1.values
+
+        #Photocentre semi-major axis in mas, and its Thiele-Innes constants
+        #as imaging_fitter builds them (gaiamock's formulas with the RV omega)
+        df['a0'] = df.a_mas.values*(frac - df.flux_ratio.values/(1+df.flux_ratio.values))
+        cw, sw = np.cos(df.omega.values), np.sin(df.omega.values)
+        cO, sO = np.cos(df.Omega.values), np.sin(df.Omega.values)
+        df['A'] = df.a0.values*(cw*cO - sw*sO*df.cosi.values)
+        df['B'] = df.a0.values*(cw*sO + sw*cO*df.cosi.values)
+        df['F'] = -df.a0.values*(sw*cO + cw*sO*df.cosi.values)
+        df['G'] = -df.a0.values*(sw*sO - cw*cO*df.cosi.values)
+
+        #Best-fit position offsets and proper motion of each sample
+        ast_data = mcmc_functions.package_ast_data(
+                self.t_ast_yr, self.psi, self.plx_factor,
+                self.ast_obs, self.ast_err)
+        hgca = self.hgca if which == 'ast_sb1_sep_hgca_sampler' else None
+        linear = np.array([ imaging_fitter.linear_solution(theta, ast_data, hgca)
+                            for theta in samples ])
+        for i, col in enumerate(['ra_off', 'dec_off', 'pmra', 'pmdec']):
+            df[col] = linear[:, i]
+
+        return df, lnprob
+
     def _get_sb2_mcmc_chain(self, which='sb2_sampler'):
 
         samples, lnprob = self._get_flat_mcmc_samples(which=which)
@@ -1461,7 +1739,17 @@ class AstrometricBinary:
         '''
         Return the adopted orbit parameters as a pandas Series: the median of
         the MCMC chain if one exists, and the nonlinear solution p0 otherwise
+
+        For the imaging_fitter samplers (ast_sb1_sep_sampler and
+        ast_sb1_sep_hgca_sampler) it is the highest-posterior sample instead:
+        their linear astrometric terms are solved per sample, so they only
+        go with the orbit of that same sample, and the posterior can have
+        two inclination modes whose median is neither
         '''
+
+        if which in ('ast_sb1_sep_sampler', 'ast_sb1_sep_hgca_sampler'):
+            ast_samples, lnprob = self.get_mcmc_chain(which=which)
+            return ast_samples.iloc[np.argmax(lnprob)]
 
         if hasattr(self, which) or which in self._loaded_chains:
             ast_samples, lnprob = self.get_mcmc_chain(which=which)
@@ -1589,6 +1877,186 @@ class AstrometricBinary:
         ax.invert_xaxis()
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def plot_companion_mass(self, M1vals, ax=None, savefig=None, which='sb1_sampler',
+                            incl_min=30, show_uncertainty=False, nsamples=100,
+                            color='black', distance=None, sep_color='xkcd:red'):
+
+        '''
+        Companion mass M2 vs orbital inclination from the RVs alone, for one
+        or more assumed primary masses M1vals (Msun): the spectroscopic mass
+        function of the which chain (its fM column, median) solved for M2
+        at each inclination from incl_min to 90 deg
+
+        show_uncertainty also draws the curve for nsamples random samples of
+        the chain's mass function, for each M1
+
+        With distance (pc), the constraint from each imaging separation of
+        load_sep is drawn too, in sep_color with the same line style per M1.
+        The separation is a_mas*g(i), with g the projection factor of the RV
+        orbit at the imaging epoch, so at each inclination the measured
+        separation and the distance give the relative semi-major axis in AU,
+        Kepler's third law gives M1+M2, and M2 follows for the assumed M1.
+        K1 is not used. M1+M2 goes as distance^3. The RV and separation
+        curves of one M1 cross at the inclination and M2 that satisfy both
+        '''
+
+        fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(9, 6))
+
+        samples, lnprob = self.get_mcmc_chain(which=which)
+        fM = np.median(samples.fM.values)
+
+        incl = np.linspace(incl_min, 90, 200)
+        sini = np.sin(np.radians(incl))
+
+        M1vals = np.atleast_1d(M1vals)
+        linestyles = ['-', '--', ':', '-.']
+
+        rng = np.random.default_rng(0)
+        for i, M1 in enumerate(M1vals):
+            ls = linestyles[i % len(linestyles)]
+
+            if show_uncertainty:
+                for fM_draw in rng.choice(samples.fM.values, size=nsamples):
+                    ax.plot(incl, utils.M2_from_mass_function(fM_draw, M1, sini),
+                            color=color, ls=ls, lw=1, alpha=0.1, rasterized=True)
+
+            ax.plot(incl, utils.M2_from_mass_function(fM, M1, sini), color=color, ls=ls, lw=2,
+                    label=r'$M_1 = %s\ M_\odot$' % M1)
+
+        if distance is not None:
+
+            #keep the y range set by the RV curves; the separation curves
+            #can run far outside it at low inclination
+            ylim = ax.get_ylim()
+            cosi = np.cos(np.radians(incl))
+
+            def M2_from_sep(row, t_sep, sep, M1):
+                #projection factor g(i) = separation for a_mas = 1
+                g = np.array([ imaging_fitter.projected_sep_model(
+                        np.array([t_sep]), 1.0, row.phi_p, row.x, row.y, row.period, c)[0]
+                        for c in cosi ])
+                a_au = sep*distance/(1000*g)
+                return a_au**3/(row.period/365.25)**2 - M1
+
+            median = samples.median()
+            for t_sep, sep in zip(self.t_sep, self.sep):
+                for i, M1 in enumerate(M1vals):
+                    ls = linestyles[i % len(linestyles)]
+                    if show_uncertainty:
+                        for j in rng.choice(len(samples), size=nsamples):
+                            ax.plot(incl, M2_from_sep(samples.iloc[j], t_sep, sep, M1),
+                                    color=sep_color, ls=ls, lw=1, alpha=0.1, rasterized=True)
+                    ax.plot(incl, M2_from_sep(median, t_sep, sep, M1), color=sep_color, ls=ls, lw=2)
+
+            ax.set_ylim(ylim)
+
+        ax.set_xlim(incl_min, 90)
+        ax.set_xlabel(r'$\rm{Orbital\ Inclination\ [deg]}$', fontsize=25)
+        ax.set_ylabel(r'$\rm{Companion\ Mass}\ [M_\odot]$', fontsize=25)
+        ax.legend(edgecolor='black', fontsize=15, loc='upper right')
+
+        return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def plot_sky_orbit(self, savefig=None, which='ast_sb1_sep_sampler'):
+
+        '''
+        Two-panel sky plot of the photocentre orbit for the imaging_fitter
+        samplers (ast_sb1_sep_sampler or ast_sb1_sep_hgca_sampler), for the
+        highest-posterior sample. Orbit only: no position offset, proper
+        motion, or parallax, with the centre of mass at the origin
+
+        Left: the orbit over one full period, with periastron joined to the
+        centre of mass, an arrow in the direction of motion, the Gaia
+        transits, and the photocentre position at each imaging epoch and,
+        if load_hgca was called, at the Hipparcos epoch. The dashed box is
+        the area of the right panel
+
+        Right: the Gaia arc. Each transit is drawn at its model position
+        shifted along the scan direction by its along-scan residual, as in
+        plot_ast_orbit, with the error (astrometric jitter included) along
+        the scan direction
+        '''
+
+        sol = self.get_orbit_solution(which=which)
+        spsi, cpsi = np.sin(self.psi), np.cos(self.psi)
+
+        #One period starting at periastron (years from the reference epoch)
+        Tp_yr = sol.Tp/365.25
+        t_full = np.linspace(Tp_yr, Tp_yr + sol.period/365.25, 3000)
+        x_full, y_full = self._get_orbit_position(t_full, sol)
+        x_peri, y_peri = x_full[0], y_full[0]
+
+        #Transits: model position + along-scan residual along the scan direction
+        resid = self._get_epoch_residuals_mas(sol)
+        err = np.hypot(self.ast_err, sol.sigma_ast)
+        x_epoch, y_epoch = self._get_orbit_position(self.t_ast_yr, sol)
+        x_data = x_epoch + resid*spsi
+        y_data = y_epoch + resid*cpsi
+
+        #Square zoom box around the Gaia arc
+        half_box = 0.65*max(np.ptp(x_data), np.ptp(y_data))
+        x_mid = 0.5*(x_data.min() + x_data.max())
+        y_mid = 0.5*(y_data.min() + y_data.max())
+        t_arc = np.linspace(self.t_ast_yr.min() - 1, self.t_ast_yr.max() + 1, 1000)
+        x_arc, y_arc = self._get_orbit_position(t_arc, sol)
+
+        fig, ax = plt.subplots(1, 2, figsize=(18, 8), gridspec_kw={'wspace': 0.25})
+
+        ax[0].plot(x_full, y_full, color='xkcd:red', lw=2, zorder=1)
+        ax[0].plot([0, x_peri], [0, y_peri], color='gray', lw=1.5, zorder=2)
+        ax[0].plot([x_peri], [y_peri], marker='s', ms=10, color='gray', markeredgecolor='black',
+                   ls='', zorder=4, label=r'$\rm{Periastron}$')
+        ax[0].plot([0], [0], marker='+', ms=16, mew=2.5, color='black', ls='', zorder=4,
+                   label=r'$\rm{Centre\ of\ mass}$')
+        ax[0].plot(x_data, y_data, marker='o', ms=6, color='white', markeredgecolor='black',
+                   mew=1.2, ls='', zorder=3, label=r'$\rm{Gaia\ DR4}$')
+        if hasattr(self, 'hgca_row'):
+            t_hip = 0.5*(self.hgca_row['epoch_ra_hip'] + self.hgca_row['epoch_dec_hip']) - imaging_fitter.DR4_REF_JYEAR
+            x_hip, y_hip = self._get_orbit_position(np.array([t_hip]), sol)
+            ax[0].plot(x_hip, y_hip, marker='D', ms=11, color='xkcd:goldenrod', markeredgecolor='black',
+                       ls='', zorder=5, label=r'$\rm{Hipparcos\ epoch}$')
+        x_sep, y_sep = self._get_orbit_position(self.t_sep/365.25, sol)
+        ax[0].plot(x_sep, y_sep, marker='X', ms=14, color='xkcd:azure', markeredgecolor='black',
+                   ls='', zorder=5, label=r'$\rm{Imaging\ epoch}$')
+
+        #Direction of motion, a quarter of the period after periastron
+        k = len(t_full)//4
+        ax[0].annotate('', xy=(x_full[k+20], y_full[k+20]), xytext=(x_full[k], y_full[k]),
+                       arrowprops=dict(arrowstyle='-|>', color='black', lw=2, mutation_scale=30), zorder=6)
+        ax[0].add_patch(Rectangle((x_mid - half_box, y_mid - half_box), 2*half_box, 2*half_box,
+                                  fill=False, ls='--', lw=1.5, edgecolor='gray', zorder=2))
+        ax[0].legend(fontsize=14, edgecolor='black', loc='best')
+        ax[0].set_aspect('equal', adjustable='datalim')
+
+        ax[1].plot(x_arc, y_arc, color='xkcd:red', lw=2, zorder=1)
+        for j in range(len(resid)):
+            ax[1].plot([x_data[j] - err[j]*spsi[j], x_data[j] + err[j]*spsi[j]],
+                       [y_data[j] - err[j]*cpsi[j], y_data[j] + err[j]*cpsi[j]],
+                       color='black', lw=1.5, zorder=2)
+        ax[1].plot(x_data, y_data, marker='o', ms=8, color='white', markeredgecolor='black',
+                   mew=1.5, ls='', zorder=3)
+        ax[1].set_xlim(x_mid - half_box, x_mid + half_box)
+        ax[1].set_ylim(y_mid - half_box, y_mid + half_box)
+        ax[1].set_aspect('equal', adjustable='box')
+
+        for a in ax:
+            a.set_xlabel(r'$\Delta\alpha^*\ \rm{[mas]}$', fontsize=25)
+            a.set_ylabel(r'$\Delta\delta\ \rm{[mas]}$', fontsize=25)
+            a.invert_xaxis()
+            a = plotutils.plotparams(a)
+
+        #Join the dashed box to the right panel. Delta alpha* increases to
+        #the left, so the box's right-hand edge is at x_mid - half_box
+        for y_box, y_panel in [(y_mid + half_box, 1), (y_mid - half_box, 0)]:
+            fig.add_artist(ConnectionPatch(xyA=(x_mid - half_box, y_box), coordsA=ax[0].transData,
+                                           xyB=(0, y_panel), coordsB=ax[1].transAxes,
+                                           color='gray', ls='--', lw=1.5))
+
+        if savefig is not None:
+            fig.savefig(savefig, bbox_inches='tight')
+
+        return fig, ax
 
     def _get_parallax_factors_radec(self, t_ast_yr):
 
@@ -1749,13 +2217,62 @@ class AstrometricBinary:
 
         resid = self._get_epoch_residuals_mas(sol, reject_outlier=reject_outlier)
 
+        #The imaging_fitter models fit an astrometric jitter, added in
+        #quadrature to the along-scan errors; show the same total error
+        ast_err = self.ast_err
+        if 'sigma_ast' in sol.index:
+            ast_err = np.hypot(self.ast_err, sol.sigma_ast)
+
         ax.axhline(0, color='gray', lw=1, ls='--', zorder=1)
-        ax.errorbar(self.t_ast_yr, resid, yerr=self.ast_err,
+        ax.errorbar(self.t_ast_yr, resid, yerr=ast_err,
                     marker='o', color='black', markeredgecolor='none',
                     ls='', zorder=2)
 
         ax.set_xlabel('Time [yr]', fontsize=20)
         ax.set_ylabel('Residuals [mas]', fontsize=20)
+
+        return plotutils.plt_return(created_fig, fig, ax, savefig)
+
+    def plot_sep_orbit(self, ax=None, savefig=None, which='ast_sb1_sep_sampler',
+                       tmin=None, tmax=None, nsamples=100, model_color='xkcd:red'):
+
+        '''
+        Projected angular separation vs time for nsamples random draws of the
+        which chain (ast_sb1_sep_sampler or ast_sb1_sep_hgca_sampler), with
+        the measured separations from load_sep and a dashed line at each of
+        their epochs
+
+        Time is in days since DR4_REF_JD, as in plot_rv_orbit. tmin and tmax
+        default to 1.2 periods ending 0.1 period after the last measurement
+        '''
+
+        fig, ax, created_fig = plotutils.fig_init(ax=ax, figsize=(10, 5))
+
+        samples, lnprob = self.get_mcmc_chain(which=which)
+
+        period = np.median(samples.period.values)
+        if tmax is None:
+            tmax = self.t_sep.max() + 0.1*period
+        if tmin is None:
+            tmin = tmax - 1.2*period
+        t = np.linspace(tmin, tmax, 1000)
+
+        rng = np.random.default_rng(0)
+        for i in rng.choice(len(samples), size=min(nsamples, len(samples)), replace=False):
+            row = samples.iloc[i]
+            ax.plot(t, imaging_fitter.projected_sep_model(t, row.a_mas, row.phi_p, row.x, row.y,
+                                                          row.period, row.cosi),
+                    color=model_color, lw=1, alpha=0.1, zorder=1, rasterized=True)
+
+        for t_sep in self.t_sep:
+            ax.axvline(t_sep, color='gray', lw=1, ls='--', zorder=0)
+        ax.errorbar(self.t_sep, self.sep, yerr=self.sep_err, marker='o', color='black',
+                    markersize=8, ls='', zorder=3)
+
+        ax.set_xlim(tmin, tmax)
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel(r'$\rm{JD} - ' + f'{DR4_REF_JD:.3f}' + r'\ \rm{[d]}$', fontsize=20)
+        ax.set_ylabel(r'$\rm{Separation\ [mas]}$', fontsize=20)
 
         return plotutils.plt_return(created_fig, fig, ax, savefig)
 
